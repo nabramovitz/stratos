@@ -23,6 +23,7 @@ import { TabNavService } from '../../../tab-nav.service';
 import { PageSideNavComponent, IPageSideNavTab } from '../page-side-nav/page-side-nav.component';
 import { PageHeaderService } from './../../../core/page-header-service/page-header.service';
 import { SideNavComponent, SideNavItem } from './../side-nav/side-nav.component';
+import { nextRegionEntry, regionEntry } from '../../../shared/utils/keyboard-regions';
 import { RoutingIndicatorComponent } from '../../../shared/components/routing-indicator/routing-indicator.component';
 import { ShowPageHeaderComponent } from '../../../shared/components/page-header/show-page-header/show-page-header.component';
 
@@ -49,6 +50,8 @@ const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), selec
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: {
     '(document:keydown.escape)': 'closeDrawer($event)',
+    '(document:keydown.f6)': 'moveRegion($event, false)',
+    '(document:keydown.shift.f6)': 'moveRegion($event, true)',
   },
 })
 
@@ -82,6 +85,7 @@ export class DashboardBaseComponent implements OnInit, OnDestroy, AfterViewInit 
       ? { mode: 'over', opened: state.isMobileNavOpen || false, iconMode: false }
       : { mode: state.sideNavPinned ? 'side' : 'over', opened: true, iconMode: !state.sidenavOpen };
   });
+  public readonly isMobile = this.dashboardSignals.isMobile;
   // Open on a narrow view, the drawer covers the page and Toggle menu.
   private readonly drawerOpen = computed(() => this.dashboardSignals.isMobile() && this.dashboardSignals.isMobileNavOpen());
   private navigatedFromDrawer = false;
@@ -100,6 +104,8 @@ export class DashboardBaseComponent implements OnInit, OnDestroy, AfterViewInit 
 
   public readonly content = viewChild<ElementRef<HTMLElement>>('content');
   private readonly pageHeader = viewChild('pageHeader', { read: ElementRef });
+  private readonly sideHelp = viewChild<ElementRef<HTMLElement>>('sideHelp');
+  private panelOpener: HTMLElement | null = null;
 
   showScrollShadow = signal(false);
   mainTabStop = signal(false);
@@ -132,6 +138,21 @@ export class DashboardBaseComponent implements OnInit, OnDestroy, AfterViewInit 
       wasOpen = open;
       afterNextRender(() => open ? this.focusDrawer() : this.leaveDrawer(), { injector: this.injector });
     });
+    // Focus follows the side panel too: to its first control when it opens,
+    // and back to the control that opened it when it closes.
+    let panelWasOpen = false;
+    effect(() => {
+      const open = this.sidePanelService.opened();
+      if (open === panelWasOpen) {
+        return;
+      }
+      panelWasOpen = open;
+      if (open) {
+        const active = document.activeElement;
+        this.panelOpener = active instanceof HTMLElement && !this.sideHelp()?.nativeElement.contains(active) ? active : null;
+      }
+      afterNextRender(() => open ? this.focusSidePanel() : this.leaveSidePanel(), { injector: this.injector });
+    });
     // A page change by a link inside the old page takes the link away, and
     // the browser keeps its Tab position where it was: start the new page at
     // its header, so the next Tab is the header's first control (Back). The
@@ -159,6 +180,53 @@ export class DashboardBaseComponent implements OnInit, OnDestroy, AfterViewInit 
   closeDrawer(event: Event) {
     if (this.drawerOpen() && !event.defaultPrevented) {
       this.dashboardData.closeSideNav();
+    }
+  }
+
+  // F6 and Shift+F6 go to the next or previous region of the page (see
+  // keyboard-regions.ts). The SSH terminal keeps F6 for the shell, and F6
+  // does nothing while a modal dialog is open: it is the only region. A
+  // modeless dialog is one more region; the dialog service puts it at the
+  // end of the document, so it comes after the page's regions.
+  moveRegion(event: Event, back: boolean) {
+    const from = document.activeElement;
+    const modalOpen = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')]
+      .some(dialog => dialog.getAttribute('aria-modal') !== 'false' && dialog.checkVisibility());
+    if (event.defaultPrevented || from?.closest('.xterm') || modalOpen) {
+      return;
+    }
+    const to = nextRegionEntry(document, from, back);
+    if (to) {
+      event.preventDefault();
+      to.focus();
+    }
+  }
+
+  // "Back to navigation" lands where F6 does in the side menu: the current
+  // page's link.
+  backToNavigation(event: Event) {
+    event.preventDefault();
+    const drawer = this.drawer();
+    (drawer && regionEntry(drawer))?.focus();
+  }
+
+  private focusSidePanel() {
+    const panel = this.sideHelp()?.nativeElement;
+    (panel && regionEntry(panel))?.focus();
+  }
+
+  // Closing makes the panel inert, which drops focus left inside it. Focus
+  // that moved on elsewhere stays there; a page change leaves the opener
+  // gone, and the new page sets its own start.
+  private leaveSidePanel() {
+    const opener = this.panelOpener;
+    this.panelOpener = null;
+    const active = document.activeElement;
+    if (active && active !== document.body && !this.sideHelp()?.nativeElement.contains(active)) {
+      return;
+    }
+    if (opener?.isConnected) {
+      opener.focus();
     }
   }
 

@@ -2,7 +2,7 @@
   <span class="sr-only" role="status" data-test="result-status">{{ resultStatus() }}</span>
 
   <!-- Toolbar -->
-  <div class="flex items-center gap-3 px-4 py-2 border-b border-content-border flex-wrap">
+  <div data-keyboard-region="list-filters" class="flex items-center gap-3 px-4 py-2 border-b border-content-border flex-wrap">
 
     @if (config().filterDropdowns) {
       @for (dd of config().filterDropdowns; track dd.label) {
@@ -393,10 +393,13 @@
   <!-- Body: loading / empty state / table. The wrapper exists so the
        horizontal edge fades can overlay exactly the scroll area. -->
   <div class="relative flex-1 min-h-0 flex flex-col">
-  <!-- A tab stop while it scrolls (WCAG 2.1.1); the focus ring is drawn
-       inside, where the wrapper cannot cut it off. -->
+  <!-- A tab stop while it scrolls (WCAG 2.1.1), named so a screen reader
+       says what the stop is (4.1.2); the focus ring is drawn inside,
+       where the wrapper cannot cut it off. -->
   <div #scrollBody data-test="scroll-body" class="relative flex-1 overflow-auto scrollbar-none focus-visible:-outline-offset-2"
-       [attr.tabindex]="isScrollable() ? 0 : null">
+       [attr.tabindex]="isScrollable() ? 0 : null"
+       [attr.role]="isScrollable() ? 'region' : null"
+       [attr.aria-label]="isScrollable() ? itemName() + ' list' : null">
     @if ((config().isAnyLoading() || isRefreshing()) && config().totalFilteredResults() === 0) {
       <app-area-loader data-test="loading" class="block h-full"
         [message]="config().loadingMessage ?? 'Loading…'"></app-area-loader>
@@ -434,20 +437,22 @@
     } @else if (config().viewMode && config().viewMode!() === 'card' && cardTemplate()) {
       <div data-test="card-grid"
            class="grid gap-3 p-3" [style.grid-template-columns]="cardGridColumns()">
-        @for (row of config().pagedItems(); track trackByRow($index, row)) {
-          <div data-test="card-projected">
+        @for (row of config().pagedItems(); track trackByRow($index, row); let i = $index, last = $last) {
+          <div data-test="card-projected" data-row-group tabindex="-1" class="relative">
             <ng-container *ngTemplateOutlet="cardTemplate(); context: { $implicit: row }"></ng-container>
+            <ng-container *ngTemplateOutlet="rowChoiceTpl; context: { $implicit: i, last: last, card: true }"></ng-container>
           </div>
         }
       </div>
     } @else if (config().viewMode && config().viewMode!() === 'card') {
       <div data-test="card-grid"
            class="grid gap-3 p-3" [style.grid-template-columns]="cardGridColumns()">
-        @for (row of config().pagedItems(); track trackByRow($index, row)) {
+        @for (row of config().pagedItems(); track trackByRow($index, row); let i = $index, last = $last) {
           <!-- The link column's link in the card is the keyboard route; the
                card-wide click is a mouse convenience, so tabindex="-1" keeps
                RouterLink from adding a second, silent tab stop. Same for rows. -->
           <div data-test="card"
+               data-row-group
                tabindex="-1"
                [routerLink]="rowLink(row)"
                [queryParams]="rowLinkQueryParams(row)"
@@ -484,7 +489,7 @@
                           type="button"
                           (click)="onToggleFavorite(fc, row, $event)"
                           [title]="isFavorite(fc, row) ? 'Remove from favorites' : 'Add to favorites'"
-                          [attr.aria-label]="isFavorite(fc, row) ? 'Remove from favorites' : 'Add to favorites'"
+                          [attr.aria-label]="favoriteLabel(fc, row)"
                           class="inline-flex items-center justify-center p-0.5 text-content-muted hover:text-accent">
                           <span aria-hidden="true" class="material-icons text-xl leading-none" [class.text-accent]="isFavorite(fc, row)">
                             {{ isFavorite(fc, row) ? 'star' : 'star_border' }}
@@ -511,7 +516,7 @@
                             type="button"
                             (click)="toggleRowActions(row, $event)"
                             title="Actions"
-                            aria-label="Row actions"
+                            [attr.aria-label]="actionsLabel(row)"
                             [attr.aria-expanded]="openActionsRowKey() === config().getRowKey(row)"
                             class="inline-flex items-center justify-center p-0.5 text-content-muted hover:text-accent">
                             <span aria-hidden="true" class="material-icons text-xl leading-none">more_vert</span>
@@ -642,6 +647,7 @@
                 }
               }
             </div>
+            <ng-container *ngTemplateOutlet="rowChoiceTpl; context: { $implicit: i, last: last, card: true }"></ng-container>
           </div>
         }
       </div>
@@ -703,8 +709,9 @@
           </tr>
         </thead>
         <tbody>
-          @for (row of config().pagedItems(); track trackByRow($index, row)) {
+          @for (row of config().pagedItems(); track trackByRow($index, row); let i = $index, last = $last) {
             <tr data-test="row"
+                data-row-group
                 tabindex="-1"
                 [routerLink]="rowStateBlocksNav(row) ? null : rowLink(row)"
                 [queryParams]="rowLinkQueryParams(row)"
@@ -719,7 +726,7 @@
                         type="button"
                         (click)="onToggleFavorite(fc, row, $event)"
                         [title]="isFavorite(fc, row) ? 'Remove from favorites' : 'Add to favorites'"
-                        [attr.aria-label]="isFavorite(fc, row) ? 'Remove from favorites' : 'Add to favorites'"
+                        [attr.aria-label]="favoriteLabel(fc, row)"
                         class="inline-flex items-center justify-center p-0.5 text-content-muted hover:text-accent">
                         <span aria-hidden="true" class="material-icons text-xl leading-none" [class.text-accent]="isFavorite(fc, row)">
                           {{ isFavorite(fc, row) ? 'star' : 'star_border' }}
@@ -733,7 +740,7 @@
                           type="button"
                           (click)="toggleRowActions(row, $event)"
                           title="Actions"
-                          aria-label="Row actions"
+                          [attr.aria-label]="actionsLabel(row)"
                           [attr.aria-expanded]="openActionsRowKey() === config().getRowKey(row)"
                           class="inline-flex items-center justify-center p-0.5 text-content-muted hover:text-accent">
                           <span aria-hidden="true" class="material-icons text-xl leading-none">more_vert</span>
@@ -858,6 +865,9 @@
                       [errorAt]="col.gauge.errorAt!" />
                   } @else {
                     {{ col.render(row) }}
+                  }
+                  @if (isLastDataColumn(col)) {
+                    <ng-container *ngTemplateOutlet="rowChoiceTpl; context: { $implicit: i, last: last }"></ng-container>
                   }
                 </td>
                 }
@@ -990,7 +1000,27 @@
         aria-label="Last page">
         <span aria-hidden="true" class="material-icons text-base leading-5">last_page</span>
       </button>
+      @if (rowChoice()) {
+        <!-- Back to the first row from the end of the list (rule 5), shown
+             while focused, like the skip link. -->
+        <button type="button" data-test="back-to-first"
+                class="sr-only focus:not-sr-only focus:ml-2 focus:px-3 focus:py-1 focus:rounded focus:border focus:border-content-border focus:bg-content-bg focus:text-content-text"
+                (click)="focusRow(0)">Back to first {{ itemName() }} on this page</button>
+      }
     </div>
   </div>
   }
 </div>
+
+<!-- The end-of-row choice (rules 4 and 5 of the keyboard access plan):
+     after a row's or card's last stop, on to the next one or back to the
+     top of this one; the last row offers the first instead. -->
+<ng-template #rowChoiceTpl let-i let-last="last" let-card="card">
+  @if (rowChoice()) {
+    <app-group-choice [card]="!!card"
+      [nextLabel]="last ? 'Back to first ' + itemName() : 'Next ' + itemName() + ': ' + rowName(config().pagedItems()[i + 1])"
+      [topLabel]="'Back to top of this ' + itemName()"
+      (nextGroup)="focusRow(last ? 0 : i + 1)"
+      (topOfGroup)="focusRow(i)" />
+  }
+</ng-template>

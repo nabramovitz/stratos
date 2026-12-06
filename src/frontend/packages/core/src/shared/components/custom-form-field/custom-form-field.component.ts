@@ -13,12 +13,14 @@ import {
   input,
   contentChild,
   signal,
-  DestroyRef
+  DestroyRef,
+  effect
 } from "@angular/core";
 import { outputToObservable, takeUntilDestroyed } from "@angular/core/rxjs-interop";
-import { FormControl, NgControl } from "@angular/forms";
+import { FormControl, NgControl, Validators } from "@angular/forms";
 
 import { CustomSelectComponent } from "../custom-select/custom-select.component";
+import { StepComponent } from "../stepper/step/step.component";
 
 /*
  * FormControl + signal bridge pattern (FWT-956)
@@ -114,6 +116,16 @@ export class CustomFormFieldComponent
 
   private destroyRef = inject(DestroyRef);
   private isInitialized = false;
+  // The stepper step this field is in, if any.
+  private step = inject(StepComponent, { optional: true });
+
+  private readonly stepErrorsShown = effect(() => {
+    if (this.step?.showErrors() && this.isInitialized) {
+      this.updateErrorMessage();
+      this.updateAriaAttributes();
+      this.cdr.markForCheck();
+    }
+  });
 
   private cdr = inject(ChangeDetectorRef);
   private placeholderObserver?: MutationObserver;
@@ -175,7 +187,6 @@ export class CustomFormFieldComponent
       }
 
       // Add ARIA attributes for accessibility
-      input.setAttribute("aria-describedby", `${this.inputId}-hint`);
       if (this.isRequired) {
         input.setAttribute("aria-required", "true");
       }
@@ -222,10 +233,15 @@ export class CustomFormFieldComponent
     // Perform initial error check and ARIA update after view is fully initialized
     // This ensures all DOM elements and form controls are ready
     if (this.isInitialized) {
-      // Re-read required state now that bindings from projected content have been applied
+      // Re-read required state now that bindings from projected content have
+      // been applied. A form can require a field by its validator alone.
       const inputElement = this.inputElement();
       if (inputElement) {
-        this.isRequired = inputElement.nativeElement.required;
+        this.isRequired = inputElement.nativeElement.required
+          || !!this.ngControl()?.control?.hasValidator(Validators.required);
+        if (this.isRequired) {
+          inputElement.nativeElement.setAttribute("aria-required", "true");
+        }
       }
       this.updateErrorMessage();
       this.updateAriaAttributes();
@@ -245,10 +261,12 @@ export class CustomFormFieldComponent
     );
   }
 
+  // An error shows once the value has changed, or once Next was pressed on
+  // the step this field is in, so an untouched empty field shows it too.
   get isInvalid(): boolean {
     const ngControl = this.ngControl();
     if (!ngControl) return false;
-    return !!(ngControl.invalid && ngControl.dirty);
+    return !!(ngControl.invalid && (ngControl.dirty || this.step?.showErrors()));
   }
 
   get isValid(): boolean {
@@ -365,18 +383,35 @@ export class CustomFormFieldComponent
   }
 
   private updateAriaAttributes(): void {
-    // For now, only update ARIA attributes for native input elements
-    // The app-select component manages its own ARIA attributes
+    // The line under the field: its error while there is one, else its hint.
+    const describedBy = this.isInvalid ? `${this.inputId}-error` : this.hintLabel() ? `${this.inputId}-hint` : null;
+
+    // A select sets these on its combobox, the element that has focus.
+    const select = this.selectComponent();
+    if (select) {
+      select.invalid.set(this.isInvalid);
+      select.describedBy.set(describedBy);
+      return;
+    }
+
     const inputElement = this.inputElement();
     if (!inputElement) return;
 
     const input = inputElement.nativeElement;
+    if (describedBy) {
+      input.setAttribute("aria-describedby", describedBy);
+    } else {
+      input.removeAttribute("aria-describedby");
+    }
 
     if (this.isInvalid) {
       input.setAttribute("aria-invalid", "true");
       input.setAttribute("aria-errormessage", `${this.inputId}-error`);
     } else {
-      input.removeAttribute("aria-invalid");
+      // "false", not absent: without it WebKit falls back to the native
+      // :invalid of an empty required input and VoiceOver says "invalid
+      // data" before the user has typed.
+      input.setAttribute("aria-invalid", "false");
       input.removeAttribute("aria-errormessage");
     }
   }

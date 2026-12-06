@@ -213,6 +213,8 @@ export { BlurDirective } from './shared/components/blur.directive';
 export { ClickStopPropagationDirective } from './core/click-stop-propagation.directive';
 export { CustomTooltipDirective } from './shared/components/custom-tooltip/custom-tooltip.directive';
 export { FocusDirective } from './shared/components/focus.directive';
+export { BoxStopDirective } from './shared/components/box-stop.directive';
+export { ChartDataTableComponent } from './shared/components/chart-data-table/chart-data-table.component';
 
 // Dialog Services and Config
 export { ConfirmationDialogService } from './shared/components/confirmation-dialog.service';

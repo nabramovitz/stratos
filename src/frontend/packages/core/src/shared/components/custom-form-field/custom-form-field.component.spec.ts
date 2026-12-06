@@ -9,6 +9,7 @@ import {
   Validators,
 } from '@angular/forms';
 import { AppErrorComponent, AppInputDirective, CustomFormFieldComponent } from './custom-form-field.component';
+import { CustomOptionComponent, CustomSelectComponent } from '../custom-select/custom-select.component';
 
 describe('CustomFormFieldComponent — Tailwind state-class getters (FWT-956)', () => {
   let component: CustomFormFieldComponent;
@@ -266,5 +267,150 @@ describe('CustomFormFieldComponent — label names the input', () => {
     expect(read.textContent?.trim()).toBe('Organization Name');
     // The star is still drawn.
     expect(label.textContent).toContain('*');
+  });
+});
+
+// A form can make a field required with Validators.required alone, with no
+// required attribute (the CF endpoint's Name). It is still required: the
+// star shows and the input says so.
+@Component({
+  standalone: true,
+  imports: [ReactiveFormsModule, CustomFormFieldComponent, AppInputDirective],
+  template: `<app-form-field><input appInput placeholder="Name" [formControl]="name"></app-form-field>`,
+})
+class ValidatorRequiredHostComponent {
+  name = new FormControl('', Validators.required);
+}
+
+describe('CustomFormFieldComponent — required by a validator', () => {
+  it('marks the field required', async () => {
+    TestBed.configureTestingModule({
+      imports: [ValidatorRequiredHostComponent],
+      providers: [provideZonelessChangeDetection()],
+    });
+    const fixture = TestBed.createComponent(ValidatorRequiredHostComponent);
+    await fixture.whenStable();
+    const el = fixture.nativeElement as HTMLElement;
+
+    expect(el.querySelector('input')!.getAttribute('aria-required')).toBe('true');
+    expect(el.querySelector('label')!.textContent).toContain('*');
+  });
+});
+
+// aria-describedby named a "-hint" element on every input, also when the
+// field had no hint. It now names the hint while it is shown, and the error
+// while there is one: what a screen reader reads after the field's name.
+@Component({
+  standalone: true,
+  imports: [ReactiveFormsModule, CustomFormFieldComponent, AppInputDirective],
+  template: `
+    <app-form-field [hintLabel]="hint"><input appInput id="described" placeholder="Name" [formControl]="name"></app-form-field>
+  `,
+})
+class DescribedHostComponent {
+  hint = '';
+  name = new FormControl('', Validators.required);
+}
+
+describe('CustomFormFieldComponent — aria-describedby', () => {
+  async function setup(hint: string) {
+    TestBed.configureTestingModule({
+      imports: [DescribedHostComponent],
+      providers: [provideZonelessChangeDetection()],
+    });
+    const fixture = TestBed.createComponent(DescribedHostComponent);
+    fixture.componentInstance.hint = hint;
+    await fixture.whenStable();
+    const el = fixture.nativeElement as HTMLElement;
+    const input = el.querySelector('input')!;
+    const described = () => (input.getAttribute('aria-describedby') ?? '').split(' ').filter(Boolean)
+      .map(id => el.querySelector(`#${id}`)?.textContent?.trim());
+    return { fixture, input, described };
+  }
+
+  it('names nothing when the field has no hint and no error', async () => {
+    const { input } = await setup('');
+    expect(input.hasAttribute('aria-describedby')).toBe(false);
+  });
+
+  it('names the hint while it is shown', async () => {
+    const { described } = await setup('Your name');
+    expect(described()).toEqual(['Your name']);
+  });
+
+  it('names the error while there is one', async () => {
+    const { fixture, input, described } = await setup('Your name');
+    input.value = 'x';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.value = '';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await fixture.whenStable();
+    expect(described()).toEqual(['This field is required']);
+  });
+});
+
+// With no aria-invalid, WebKit falls back to the native :invalid of an empty
+// required input, and VoiceOver says "invalid data" before the user has typed.
+// A select in a form field showed its error text, but the combobox was not
+// marked invalid nor pointed at the text: the field set these on native
+// inputs only.
+@Component({
+  standalone: true,
+  imports: [ReactiveFormsModule, CustomFormFieldComponent, CustomSelectComponent, CustomOptionComponent],
+  template: `
+    <app-form-field hintLabel="Where it runs">
+      <app-select id="cf" placeholder="Cloud Foundry" [formControl]="cf"><app-option value="a">CF A</app-option></app-select>
+    </app-form-field>
+  `,
+})
+class SelectFieldHostComponent {
+  cf = new FormControl<string | null>(null, Validators.required);
+}
+
+describe('CustomFormFieldComponent — a select', () => {
+  it('marks the combobox invalid and points it at the error, else at the hint', async () => {
+    TestBed.configureTestingModule({
+      imports: [SelectFieldHostComponent],
+      providers: [provideZonelessChangeDetection()],
+    });
+    const fixture = TestBed.createComponent(SelectFieldHostComponent);
+    await fixture.whenStable();
+    const el = fixture.nativeElement as HTMLElement;
+    const combobox = el.querySelector('[role="combobox"]')!;
+    const described = () => (combobox.getAttribute('aria-describedby') ?? '').split(' ').filter(Boolean)
+      .map(id => el.querySelector(`#${id}`)?.textContent?.trim());
+
+    expect(combobox.getAttribute('aria-invalid')).toBeNull();
+    expect(described()).toEqual(['Where it runs']);
+
+    const cf = fixture.componentInstance.cf;
+    cf.markAsDirty();
+    cf.setValue(null);
+    await fixture.whenStable();
+    expect(combobox.getAttribute('aria-invalid')).toBe('true');
+    expect(described()).toEqual(['This field is required']);
+
+    cf.setValue('a');
+    await fixture.whenStable();
+    expect(combobox.getAttribute('aria-invalid')).toBeNull();
+    expect(described()).toEqual(['Where it runs']);
+  });
+});
+
+describe('CustomFormFieldComponent — aria-invalid', () => {
+  it('is "false" on a field that shows no error, "true" once it does', async () => {
+    TestBed.configureTestingModule({
+      imports: [ProjectedErrorHostComponent],
+      providers: [provideZonelessChangeDetection()],
+    });
+    const fixture = TestBed.createComponent(ProjectedErrorHostComponent);
+    await fixture.whenStable();
+    const input = (fixture.nativeElement as HTMLElement).querySelector('input')!;
+    expect(input.getAttribute('aria-invalid')).toBe('false');
+
+    input.value = 'taken';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await fixture.whenStable();
+    expect(input.getAttribute('aria-invalid')).toBe('true');
   });
 });

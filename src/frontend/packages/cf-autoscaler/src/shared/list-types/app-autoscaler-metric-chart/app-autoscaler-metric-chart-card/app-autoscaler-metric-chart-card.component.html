@@ -1,6 +1,8 @@
 @if (metricData(); as metricData) {
   @if (metricData.length > 0) {
-    <div class="card">
+    <!-- One Tab stop per chart, named by its metric (rule 9 of the keyboard
+         access plan). -->
+    <div class="card" appBoxStop role="group" [attr.aria-label]="metricType()">
       <div class="card-header">
         <h3 class="card-title">
           {{metricType()}}
@@ -14,6 +16,7 @@
         <div class="flex flex-wrap items-start gap-6">
           <div class="flex justify-center shrink-0">
             <canvas baseChart
+              role="img" [attr.aria-label]="gaugeName()"
               [type]="'doughnut'"
               [data]="gaugeData()"
               [options]="gaugeOptions()"

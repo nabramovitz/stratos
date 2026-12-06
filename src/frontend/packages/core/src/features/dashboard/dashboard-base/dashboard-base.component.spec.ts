@@ -1,5 +1,5 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { provideZonelessChangeDetection } from '@angular/core';
+import { Component, provideZonelessChangeDetection } from '@angular/core';
 import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
 import { Router } from '@angular/router';
 import { Portal } from '@angular/cdk/portal';
@@ -14,6 +14,9 @@ import { MetricsService } from '../../metrics/services/metrics-service';
 import { PageSideNavComponent } from '../page-side-nav/page-side-nav.component';
 import { SideNavComponent } from '../side-nav/side-nav.component';
 import { DashboardBaseComponent } from './dashboard-base.component';
+
+@Component({ template: '<button type="button">Close</button>', standalone: true })
+class PanelContentStubComponent {}
 
 describe('DashboardBaseComponent', () => {
   let component: DashboardBaseComponent;
@@ -164,6 +167,15 @@ describe('DashboardBaseComponent', () => {
       await fixture.whenStable();
     });
 
+    // An open panel keeps its Escape listener on the document; close it
+    // here, as a page change does in the app, before the host goes.
+    afterEach(() => {
+      const service = TestBed.inject(SidePanelService);
+      if (service.opened()) {
+        service.hide();
+      }
+    });
+
     // The closed panel sits off screen but was a role="button" tabindex="0"
     // div, so Tab landed in it and its whole text became one button name.
     it('is a labelled panel, not a button', () => {
@@ -181,6 +193,198 @@ describe('DashboardBaseComponent', () => {
       TestBed.inject(SidePanelService).open();
       await fixture.whenStable();
       expect(panel().hasAttribute('inert')).toBe(false);
+    });
+
+    // Opening the panel left focus on the control that opened it, with the
+    // panel last in the page, and closing it dropped focus to the page body.
+    describe('focus', () => {
+      let service: SidePanelService;
+      let opener: HTMLButtonElement;
+      const close = (): HTMLButtonElement => panel().querySelector('button')!;
+
+      beforeEach(async () => {
+        document.body.appendChild(fixture.nativeElement);
+        opener = document.createElement('button');
+        document.body.appendChild(opener);
+        opener.focus();
+        service = TestBed.inject(SidePanelService);
+        service.show(PanelContentStubComponent);
+        await fixture.whenStable();
+      });
+
+      afterEach(() => {
+        fixture.nativeElement.remove();
+        opener.remove();
+      });
+
+      it('moves to the panel when it opens', () => {
+        expect(document.activeElement).toBe(close());
+      });
+
+      it('returns to the control that opened it when it closes', async () => {
+        close().focus();
+        service.hide();
+        await fixture.whenStable();
+        expect(document.activeElement).toBe(opener);
+      });
+
+      it('returns to the control that opened it on Escape', async () => {
+        close().focus();
+        close().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await fixture.whenStable();
+        expect(panel().hasAttribute('inert')).toBe(true);
+        expect(document.activeElement).toBe(opener);
+      });
+
+      it('stays where it moved to when the panel closes', async () => {
+        const elsewhere = document.createElement('button');
+        document.body.appendChild(elsewhere);
+        elsewhere.focus();
+        service.hide();
+        await fixture.whenStable();
+        expect(document.activeElement).toBe(elsewhere);
+        elsewhere.remove();
+      });
+
+      it('is an F6 region while open', () => {
+        expect(panel().getAttribute('data-keyboard-region')).toBe('side-panel');
+      });
+    });
+  });
+
+  // F6 and Shift+F6 move between the page's regions, so a keyboard user does
+  // not Tab through the side menu, header and action bar to reach a region.
+  describe('F6 regions', () => {
+    const root = (): HTMLElement => fixture.nativeElement;
+    const press = (back = false) => {
+      const event = new KeyboardEvent('keydown', { key: 'F6', shiftKey: back, bubbles: true, cancelable: true });
+      (document.activeElement ?? document.body).dispatchEvent(event);
+      return event;
+    };
+    const inMenu = () => root().querySelector('#main-nav-drawer')!.contains(document.activeElement);
+    let filters: HTMLElement;
+    let filter: HTMLSelectElement;
+
+    beforeEach(async () => {
+      document.body.appendChild(root());
+      await fixture.whenStable();
+      filters = document.createElement('div');
+      filters.setAttribute('data-keyboard-region', 'list-filters');
+      filter = document.createElement('select');
+      filters.appendChild(filter);
+      root().querySelector('main')!.appendChild(filters);
+      (document.activeElement as HTMLElement | null)?.blur();
+    });
+
+    afterEach(() => {
+      root().remove();
+    });
+
+    it('marks the side menu as a region', () => {
+      expect(root().querySelector('#main-nav-drawer')!.getAttribute('data-keyboard-region')).toBe('side-menu');
+    });
+
+    it('goes from region to region with F6 and back with Shift+F6', () => {
+      const event = press();
+      expect(inMenu()).toBe(true);
+      expect(event.defaultPrevented).toBe(true);
+      press();
+      expect(document.activeElement).toBe(filter);
+      press(true);
+      expect(inMenu()).toBe(true);
+    });
+
+    it('wraps round from the last region to the first', () => {
+      filter.focus();
+      press();
+      expect(inMenu()).toBe(true);
+    });
+
+    it('leaves F6 to the SSH terminal', () => {
+      const terminal = document.createElement('div');
+      terminal.className = 'xterm';
+      const input = document.createElement('textarea');
+      terminal.appendChild(input);
+      root().querySelector('main')!.appendChild(terminal);
+      input.focus();
+      const event = press();
+      expect(document.activeElement).toBe(input);
+      expect(event.defaultPrevented).toBe(false);
+    });
+
+    // As the dialog service builds them: appended to the document, outside
+    // the layout; a modeless one is marked as a region.
+    const openDialog = (modeless: boolean) => {
+      const dialog = document.createElement('div');
+      dialog.setAttribute('role', 'dialog');
+      dialog.setAttribute('aria-modal', modeless ? 'false' : 'true');
+      if (modeless) {
+        dialog.setAttribute('data-keyboard-region', '');
+      }
+      const cancel = document.createElement('button');
+      dialog.appendChild(cancel);
+      document.body.appendChild(dialog);
+      return { dialog, cancel };
+    };
+
+    it('does nothing while a modal dialog is open', () => {
+      const { dialog, cancel } = openDialog(false);
+      cancel.focus();
+      const event = press();
+      expect(document.activeElement).toBe(cancel);
+      expect(event.defaultPrevented).toBe(false);
+      dialog.remove();
+    });
+
+    it('takes an open modeless dialog as the last region', () => {
+      const { dialog, cancel } = openDialog(true);
+      filter.focus();
+      press();
+      expect(document.activeElement).toBe(cancel);
+      press();
+      expect(inMenu()).toBe(true);
+      press(true);
+      expect(document.activeElement).toBe(cancel);
+      press(true);
+      expect(document.activeElement).toBe(filter);
+      dialog.remove();
+    });
+  });
+
+  // The twin of the skip link: from the top of the page back to the side
+  // menu, for users who do not know F6.
+  describe('Back to navigation link', () => {
+    const root = (): HTMLElement => fixture.nativeElement;
+    const link = (): HTMLAnchorElement | null => root().querySelector('a[href="#main-nav-drawer"]');
+    const focusable = 'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+    beforeEach(async () => {
+      document.body.appendChild(root());
+      await fixture.whenStable();
+    });
+
+    afterEach(() => {
+      root().remove();
+    });
+
+    it('is the first stop after the side menu, before the page header', () => {
+      const stops = [...root().querySelectorAll(focusable)];
+      const drawer = root().querySelector('#main-nav-drawer')!;
+      const afterMenu = stops.find(s => drawer.compareDocumentPosition(s) & Node.DOCUMENT_POSITION_FOLLOWING && !drawer.contains(s));
+      expect(afterMenu).toBe(link());
+      expect(link()!.textContent!.trim()).toBe('Back to navigation');
+      expect(link()!.compareDocumentPosition(root().querySelector('app-show-page-header')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it('moves focus into the side menu when used', () => {
+      link()!.click();
+      expect(root().querySelector('#main-nav-drawer')!.contains(document.activeElement)).toBe(true);
+    });
+
+    it('is left out on a narrow view, where Toggle menu opens the menu', async () => {
+      TestBed.inject(DashboardDataService).enableMobileNav();
+      await fixture.whenStable();
+      expect(link()).toBeNull();
     });
   });
 

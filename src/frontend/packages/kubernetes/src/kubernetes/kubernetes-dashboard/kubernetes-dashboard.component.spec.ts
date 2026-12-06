@@ -1,4 +1,3 @@
-import { HttpClient, HttpHandler } from '@angular/common/http';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideZonelessChangeDetection } from '@angular/core';
 import { provideNoopAnimations } from '@angular/platform-browser/animations';
@@ -21,7 +20,6 @@ import { KubernetesDashboardTabComponent } from './kubernetes-dashboard.componen
 describe('KubernetesDashboardTabComponent', () => {
   let component: KubernetesDashboardTabComponent;
   let fixture: ComponentFixture<KubernetesDashboardTabComponent>;
-  let originalFetch: typeof fetch;
 
   beforeEach(async () => {
     // Manually register catalog entities before TestBed setup
@@ -33,27 +31,6 @@ describe('KubernetesDashboardTabComponent', () => {
     ];
     entities.forEach(entity => entityCatalog.register(entity));
 
-    // Mock fetch to prevent iframe from making network requests
-    // The component creates an iframe with src="/pp/v1/kubedash/{guid}/login"
-    // In test environment, this would trigger fetch requests that fail
-    originalFetch = global.fetch;
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      statusText: 'OK',
-      headers: new Headers(),
-      json: async () => ({}),
-      text: async () => '',
-      blob: async () => new Blob(),
-      arrayBuffer: async () => new ArrayBuffer(0),
-      formData: async () => new FormData(),
-      clone: function() { return this; },
-      body: null,
-      bodyUsed: false,
-      type: 'basic' as ResponseType,
-      url: '',
-      redirected: false,
-    } as Response);
 
     await TestBed.configureTestingModule({
       imports: [
@@ -75,8 +52,6 @@ describe('KubernetesDashboardTabComponent', () => {
           }
         },
         TabNavService,
-        HttpClient,
-        HttpHandler,
         provideZonelessChangeDetection(),
         provideNoopAnimations(),
       ]
@@ -96,9 +71,6 @@ describe('KubernetesDashboardTabComponent', () => {
   });
 
   afterEach(() => {
-    // Restore original fetch
-    global.fetch = originalFetch;
-
     // Clean up any pending timers from checkPageLoad setTimeout
     vi.clearAllTimers();
 

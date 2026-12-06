@@ -10,6 +10,8 @@ import { CopyToClipboardComponent } from '../copy-to-clipboard/copy-to-clipboard
 import { SignalListCellTemplateDirective } from './signal-list-cell-template.directive';
 import { rangeIsComplete, resolveRelativeDay, SignalListRangeBoundMode, SignalListRangeValue, SignalListRangeValueType } from './range-filter';
 import { AbbrTextComponent } from '../abbr-text/abbr-text.component';
+import { focusGroup } from '../../utils/keyboard-regions';
+import { GroupChoiceComponent } from '../group-choice/group-choice.component';
 
 export type SignalListPillColor = 'success' | 'warning' | 'danger' | 'neutral';
 
@@ -513,12 +515,18 @@ export interface SignalListConfig<T> {
   // SignalListRangeFilter. lastRefreshedAt is the first consumer. Only the
   // entry whose `field` matches the current filterField() renders.
   readonly filterRanges?: readonly SignalListRangeFilter[];
+  // The thing one row describes, for the keyboard choice at the end of each
+  // row or card: "Next app", "Back to top of this app". Default "item".
+  readonly itemName?: string;
+  // False when the rows all describe one thing (the metric charts of one
+  // app): then a row is not a group of its own and gets no choice.
+  readonly rowGroups?: boolean;
 }
 
 @Component({
   selector: 'app-signal-list',
   standalone: true,
-  imports: [CommonModule, RouterModule, UsageGaugeComponent, AppBusyComponent, AppAreaLoaderComponent, CopyToClipboardComponent, AbbrTextComponent],
+  imports: [CommonModule, RouterModule, UsageGaugeComponent, AppBusyComponent, AppAreaLoaderComponent, CopyToClipboardComponent, AbbrTextComponent, GroupChoiceComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './signal-list.component.html',
   host: { class: 'block h-full min-h-0' },
@@ -879,6 +887,29 @@ export class SignalListComponent<T> implements AfterViewInit {
       c.kind !== 'checkbox' && c.kind !== 'favorite' &&
       c.kind !== 'actions' && c.kind !== 'radio'
     ) ?? null;
+  }
+
+  // Keyboard groups: each row or card is one group. After its last stop a
+  // choice moves on to the next one or back to the top of this one, and
+  // the last offers the first instead (rules 4–6 of the keyboard access
+  // plan). Only when the page shows more than one row.
+  protected readonly rowChoice = computed(() => this.config().rowGroups !== false && this.config().pagedItems().length > 1);
+  protected readonly itemName = computed(() => this.config().itemName ?? 'item');
+
+  // The table cell that ends a row: the last data column (the favorite and
+  // actions columns sit in the leading cell).
+  isLastDataColumn(col: SignalListColumn<T>): boolean {
+    const last = this.config().columns.filter(c => c.kind !== 'favorite' && c.kind !== 'actions').at(-1);
+    return !!last && (last.key ?? last.header) === (col.key ?? col.header);
+  }
+
+  rowName(row: T | undefined): string {
+    return row === undefined ? '' : this.titleColumn()?.render(row) ?? '';
+  }
+
+  // Focus the index-th row or card on this page (see focusGroup).
+  focusRow(index: number): void {
+    focusGroup(this.host.nativeElement.querySelectorAll<HTMLElement>('[data-row-group]')[index]);
   }
 
   // True when `col` is the card's title column. Compared by identity (key,
@@ -1567,6 +1598,22 @@ export class SignalListComponent<T> implements AfterViewInit {
 
   // Accessible name of a row's checkbox or radio: the column's header (or
   // "Select" for an unheaded selection column) and the row's title cell.
+  // The row's icon buttons say which row they act on: a screen reader user
+  // who Tabs to one hears "Add web-app to favorites", not the same words on
+  // every row. A list with no title column keeps the plain names.
+  favoriteLabel(col: SignalListColumn<T>, row: T): string {
+    const name = this.rowName(row);
+    if (this.isFavorite(col, row)) {
+      return name ? `Remove ${name} from favorites` : 'Remove from favorites';
+    }
+    return name ? `Add ${name} to favorites` : 'Add to favorites';
+  }
+
+  actionsLabel(row: T): string {
+    const name = this.rowName(row);
+    return name ? `Actions for ${name}` : 'Row actions';
+  }
+
   rowSelectLabel(col: SignalListColumn<T>, row: T): string {
     const title = this.titleColumn()?.render(row) ?? '';
     return `${col.header || 'Select'} ${title}`.trim();

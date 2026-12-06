@@ -19,6 +19,7 @@ import {
   AppScalingTrigger,
 } from '../../../../store/app-autoscaler.types';
 import { AppAutoscalerComboChartComponent } from './combo-chart/combo-chart.component';
+import { BoxStopDirective } from '../../../../../../core/src/shared/components/box-stop.directive';
 
 
 @Component({
@@ -29,7 +30,8 @@ import { AppAutoscalerComboChartComponent } from './combo-chart/combo-chart.comp
   imports: [
     CommonModule,
     BaseChartDirective,
-    AppAutoscalerComboChartComponent
+    AppAutoscalerComboChartComponent,
+    BoxStopDirective,
   ]
 })
 
@@ -101,6 +103,12 @@ export class AppAutoscalerMetricChartCardComponent extends CardCell<APIResource<
   // chartMaxValue / unit).
   public gaugeData!: Signal<ChartConfiguration<'doughnut'>['data']>;
   public gaugeOptions!: Signal<ChartConfiguration<'doughnut'>['options']>;
+  // The gauge's name says what it draws (WCAG 1.1.1).
+  public readonly gaugeName = computed(() => {
+    const entity = this.metricData()?.[0]?.entity;
+    return AutoscalerConstants.gaugeLabel(this.metricType(), entity?.latest?.target?.[0]?.value,
+      entity?.chartMaxValue, entity?.unit ?? '');
+  });
 
   constructor() {
     super();

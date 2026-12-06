@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import { TestBed } from '@angular/core/testing';
 import { Component, signal } from '@angular/core';
 import { provideRouter } from '@angular/router';
@@ -7,7 +7,7 @@ import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { EndpointModel } from '@stratosui/store';
 import { seedEndpointsDataService } from '@stratosui/store/testing';
 import { SignalListComponent } from './signal-list.component';
-import type { SignalListConfig, SignalListDropdown, SignalListDropdownOption, SignalListMultiFilter, SignalListRowState } from './signal-list.component';
+import type { SignalListColumn, SignalListConfig, SignalListDropdown, SignalListDropdownOption, SignalListMultiFilter, SignalListRowState } from './signal-list.component';
 import type { SignalListRangeValue } from './range-filter';
 import { SignalListCellTemplateDirective } from './signal-list-cell-template.directive';
 
@@ -357,13 +357,20 @@ describe('SignalListComponent', () => {
     };
     expect(body.hasAttribute('tabindex')).toBe(false);
 
+    expect(body.hasAttribute('role')).toBe(false);
+
     size(500);
     await fixture.whenStable();
     expect(body.getAttribute('tabindex')).toBe('0');
+    // A Tab stop says what it is: a region named after the list's rows.
+    expect(body.getAttribute('role')).toBe('region');
+    expect(body.getAttribute('aria-label')).toBe('item list');
 
     size(100);
     await fixture.whenStable();
     expect(body.hasAttribute('tabindex')).toBe(false);
+    expect(body.hasAttribute('role')).toBe(false);
+    expect(body.hasAttribute('aria-label')).toBe(false);
   });
 
   describe('row-action menu and the Escape key', () => {
@@ -2817,6 +2824,36 @@ describe('SignalListComponent control names', () => {
     expect(Array.from(root.querySelectorAll('[data-test="row-radio"]')).map(name)).toEqual(['Pick one', 'Pick two']);
   });
 
+  it('names the favorite and actions buttons after their row', async () => {
+    const fixture = TestBed.createComponent(Host);
+    const cols = (title: boolean): SignalListColumn<{ name: string }>[] => [
+      ...(title ? [{ header: 'Name', render: (r: { name: string }) => r.name }] : []),
+      { header: '', kind: 'favorite', render: () => '', favorite: { keys: signal(new Set(['two'])), toggle: () => {} } },
+      { header: '', kind: 'actions', render: () => '', actions: () => [{ label: 'Delete', invoke: () => {} }] },
+    ];
+    fixture.componentInstance.config = { ...fixture.componentInstance.config, columns: cols(true) };
+    await fixture.whenStable();
+    const root: HTMLElement = fixture.nativeElement;
+    const names = (sel: string) => Array.from(root.querySelectorAll(sel)).map(name);
+    const expected = {
+      stars: ['Add one to favorites', 'Remove two from favorites'],
+      actions: ['Actions for one', 'Actions for two'],
+    };
+    expect(names('[data-test="favorite-star"]')).toEqual(expected.stars);
+    expect(names('[data-test="row-actions"]')).toEqual(expected.actions);
+
+    fixture.componentInstance.config = { ...fixture.componentInstance.config, viewMode: signal<'table' | 'card'>('card') };
+    await fixture.whenStable();
+    expect(names('[data-test="favorite-star"]')).toEqual(expected.stars);
+    expect(names('[data-test="row-actions"]')).toEqual(expected.actions);
+
+    // No title column: no name to add, so the plain names stay.
+    fixture.componentInstance.config = { ...fixture.componentInstance.config, columns: cols(false) };
+    await fixture.whenStable();
+    expect(names('[data-test="favorite-star"]')).toEqual(['Add to favorites', 'Remove from favorites']);
+    expect(names('[data-test="row-actions"]')).toEqual(['Row actions', 'Row actions']);
+  });
+
   // A screen reader says which column sorts the table, and which way: the
   // sorted header has aria-sort, and only that one (WCAG 1.3.1).
   it('marks the sorted column header with aria-sort', async () => {
@@ -3105,3 +3142,132 @@ describe('SignalListComponent keeps focus on a pressed control', () => {
 function listOf<H>(fixture: ReturnType<typeof TestBed.createComponent<H>>) {
   return fixture.debugElement.children[0].componentInstance as SignalListComponent<any>;
 }
+
+// Keyboard groups (rules 4–6 of the keyboard access plan): each row or card
+// is one group. After its last stop a choice moves on to the next group or
+// back to the top of this one; the last group offers the first instead, and
+// a stop after the paging controls goes back to the first group too. Shown
+// only while focused, and only when the page has more than one row.
+describe('SignalListComponent end-of-row choice', () => {
+  const buttons = (el: Element) => [...el.querySelectorAll<HTMLButtonElement>('[data-row-choice] button')];
+  const labels = (el: Element) => buttons(el).map(b => b.textContent?.trim());
+
+  async function render(extra: Partial<SignalListConfig<{ name: string }>> = {}, items = ['one', 'two', 'three']) {
+    const fixture = TestBed.createComponent(Host);
+    fixture.componentInstance.items.set(items.map(name => ({ name })));
+    fixture.componentInstance.config = {
+      ...fixture.componentInstance.config,
+      totalFilteredResults: signal(items.length).asReadonly(),
+      ...extra,
+    };
+    document.body.appendChild(fixture.nativeElement);
+    await fixture.whenStable();
+    return fixture.nativeElement as HTMLElement;
+  }
+  const rows = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>('[data-test="row"]')];
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  it('ends each row with Next and Back to top, and the last row with Back to first', async () => {
+    const root = await render({ itemName: 'app' });
+    const [one, two, three] = rows(root);
+    expect(labels(one)).toEqual(['Next app: two', 'Back to top of this app']);
+    expect(labels(two)).toEqual(['Next app: three', 'Back to top of this app']);
+    expect(labels(three)).toEqual(['Back to first app', 'Back to top of this app']);
+  });
+
+  it('calls the thing an item when the list does not name it', async () => {
+    const root = await render();
+    expect(labels(rows(root)[0])).toEqual(['Next item: two', 'Back to top of this item']);
+  });
+
+  it('puts the choice after the row\'s last control', async () => {
+    const root = await render({
+      columns: [
+        { header: 'Name', kind: 'link', link: r => ['/x', r.name], render: r => r.name },
+        { header: 'Note', render: () => 'note' },
+      ],
+    });
+    const row = rows(root)[0];
+    const stops = [...row.querySelectorAll<HTMLElement>('a[href], button')];
+    expect(stops.at(-2)!.closest('[data-row-choice]')).not.toBeNull();
+    expect(stops[0].closest('[data-row-choice]')).toBeNull();
+    expect(row.querySelector('td:last-child [data-row-choice]')).not.toBeNull();
+  });
+
+  it('shows the choice only while focus is in it', async () => {
+    const root = await render();
+    const choice = rows(root)[0].querySelector('[data-row-choice]')!;
+    expect(choice.classList).toContain('sr-only');
+    expect(choice.classList).toContain('focus-within:not-sr-only');
+  });
+
+  it('moves focus to the first control of the next row, the top of this row and the first row', async () => {
+    const root = await render({
+      columns: [{ header: 'Name', kind: 'link', link: r => ['/x', r.name], render: r => r.name }],
+    });
+    const [one, two, three] = rows(root);
+    const link = (row: HTMLElement) => row.querySelector('a')!;
+    buttons(one)[0].click();
+    expect(document.activeElement).toBe(link(two));
+    buttons(two)[1].click();
+    expect(document.activeElement).toBe(link(two));
+    buttons(three)[0].click();
+    expect(document.activeElement).toBe(link(one));
+  });
+
+  // A row of text only still gets focus, so a screen reader reads it.
+  it('focuses a row with no control itself', async () => {
+    const root = await render();
+    const [one, two] = rows(root);
+    buttons(one)[0].click();
+    expect(document.activeElement).toBe(two);
+  });
+
+  it('adds Back to first after the paging controls', async () => {
+    const root = await render({ itemName: 'app' });
+    const back = root.querySelector<HTMLButtonElement>('[data-test="back-to-first"]')!;
+    expect(back.textContent?.trim()).toBe('Back to first app on this page');
+    expect(back.classList).toContain('sr-only');
+    const last = root.querySelector('[aria-label="Last page"]')!;
+    expect(last.compareDocumentPosition(back) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    back.click();
+    expect(document.activeElement).toBe(rows(root)[0]);
+  });
+
+  it('leaves the choice out when the page shows one row', async () => {
+    const root = await render({}, ['one']);
+    expect(root.querySelector('[data-row-choice]')).toBeNull();
+    expect(root.querySelector('[data-test="back-to-first"]')).toBeNull();
+  });
+
+  // The rows describe one thing (the autoscaler metric cards of one app).
+  it('leaves the choice out when the rows are one group', async () => {
+    const root = await render({ rowGroups: false });
+    expect(root.querySelector('[data-row-choice]')).toBeNull();
+    expect(root.querySelector('[data-test="back-to-first"]')).toBeNull();
+  });
+
+  it('gives each card the same choice', async () => {
+    const root = await render({ itemName: 'app', viewMode: signal<'table' | 'card'>('card') });
+    const cards = [...root.querySelectorAll<HTMLElement>('[data-test="card"]')];
+    expect(labels(cards[0])).toEqual(['Next app: two', 'Back to top of this app']);
+    expect(labels(cards[2])).toEqual(['Back to first app', 'Back to top of this app']);
+    buttons(cards[0])[0].click();
+    expect(document.activeElement).toBe(cards[1]);
+  });
+
+  // A card is narrower than the two buttons: the choice wraps inside the
+  // card along its bottom, where a row's sits at the row's right.
+  it('keeps a card\'s choice inside the card', async () => {
+    const card = (await render({ viewMode: signal<'table' | 'card'>('card') })).querySelector('[data-row-choice]')!;
+    expect(card.classList).toContain('focus-within:bottom-2');
+    expect(card.classList).toContain('focus-within:flex-wrap');
+    document.body.innerHTML = '';
+    const row = (await render()).querySelector('[data-row-choice]')!;
+    expect(row.classList).not.toContain('focus-within:bottom-2');
+    expect(row.classList).toContain('focus-within:right-2');
+  });
+});
