@@ -16,6 +16,7 @@ import {
 } from '../../../shared/signal-list-configs/service-instance/cf-service-instances-signal-config.service';
 import { StServiceInstance } from '../../../services/endpoint-data/stratos-types';
 import { ConfirmationDialogService, TailwindDialogService, TailwindSnackBarService } from '@stratosui/core';
+import { pageHeading } from '@test-framework/cf';
 import { ShareServiceInstanceDialogComponent } from './share-service-instance-dialog.component';
 
 function source<T>(value: T, error: unknown = null): SignalSource<T> {
@@ -366,6 +367,11 @@ describe('ServiceInstanceSummaryComponent — last operation (#6002)', () => {
   const withOp = (type: string, state: string, description: string) =>
     ({ ...managed, lastOperation: { type, state, description } }) as unknown as StServiceInstance;
 
+  it('leaves no heading level out above the card title', async () => {
+    const headings = [...(await renderElement(managed as StServiceInstance)).querySelectorAll('h1, h2, h3')];
+    expect(headings.slice(0, 2).map(h => h.tagName)).toEqual(['H2', 'H3']);
+  });
+
   it('names the operation and shows a failure\'s reason as text, markup stripped', async () => {
     const text = await render(withOp('update', 'failed', '<p>Plan <b>large</b> is not available</p>'));
     expect(text).toContain('Last operation: Update failed Plan large is not available');
@@ -422,5 +428,49 @@ describe('ServiceInstanceSummaryComponent — last operation (#6002)', () => {
     const el = await renderElement(withOp('create', 'failed', page));
     const reason = el.querySelector('app-error-text')!;
     expect(reason.closest('.meta-card-item-row-top')).not.toBeNull();
+  });
+});
+
+// Without an instance to name, while it loads or when it cannot be read,
+// the heading names the kind of page: it is never empty (WCAG 1.3.1).
+describe('ServiceInstanceSummaryComponent — page heading', () => {
+  async function heading(read: SignalSource<StServiceInstance | null>): Promise<string | undefined> {
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      imports: [ServiceInstanceSummaryComponent],
+      providers: [
+        provideZonelessChangeDetection(),
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        provideRouter([]),
+        provideNoopAnimations(),
+        {
+          provide: ServiceCatalogDataService,
+          useValue: { serviceInstance: vi.fn(() => read), serviceBindingsForInstance: vi.fn(() => source([])) },
+        },
+        { provide: EndpointDataRegistry, useValue: { acquire: vi.fn(), release: vi.fn() } },
+        { provide: EntityDeleteController, useValue: {} },
+        { provide: CfServiceInstancesSignalConfigService, useValue: {} },
+        { provide: ConfirmationDialogService, useValue: {} },
+        { provide: TailwindSnackBarService, useValue: {} },
+        { provide: TailwindDialogService, useValue: { open: vi.fn() } },
+      ],
+    });
+    const fixture = TestBed.createComponent(ServiceInstanceSummaryComponent);
+    await fixture.whenStable();
+    return pageHeading(fixture);
+  }
+
+  it('is the name of the instance', async () => {
+    expect(await heading(source<StServiceInstance | null>(managed))).toBe('db');
+  });
+
+  it('is "Service instance" when the instance cannot be loaded', async () => {
+    expect(await heading(source<StServiceInstance | null>(null, { status: 404 }))).toBe('Service instance');
+  });
+
+  it('is "Service instance" while the instance is loading', async () => {
+    const loading = { ...source<StServiceInstance | null>(null), isLoading: signal(true).asReadonly() };
+    expect(await heading(loading)).toBe('Service instance');
   });
 });

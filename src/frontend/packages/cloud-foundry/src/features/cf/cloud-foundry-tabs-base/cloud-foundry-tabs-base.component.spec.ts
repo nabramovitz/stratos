@@ -8,12 +8,13 @@ import { provideNoopAnimations } from '@angular/platform-browser/animations';
 import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from 'vitest';
 import {
   CurrentUserPermissionsService,
+  EndpointsService,
   TabNavService
 } from '@stratosui/core';
 import { CfCurrentUserPermissions, cfCurrentUserPermissionsService } from '@stratosui/cloud-foundry';
 import { TEST_CATALOGUE_ENTITIES, generateStratosEntities, EntityCatalogTestModule, EntityCatalogHelper, EntityCatalogHelpers } from '@stratosui/store';
 import { STORE_TEST_PROVIDERS, testSCFEndpointGuid, populateStoreWithTestEndpoint } from '@stratosui/store/testing';
-import { generateCFEntities, generateTestCfEndpointServiceProvider } from '@test-framework/cf';
+import { generateCFEntities, generateTestCfEndpointServiceProvider, pageHeading } from '@test-framework/cf';
 import { ActiveRouteCfOrgSpace } from '../cf-page.types';
 import { CfUsersPagedDataService } from '../../../shared/data-services/cf-users-paged-data.service';
 import { CloudFoundryService } from '../../../shared/data-services/cloud-foundry.service';
@@ -72,6 +73,22 @@ describe('CloudFoundryTabsBaseComponent', () => {
 
   it('should create', () => {
     expect(component).toBeTruthy();
+  });
+
+  // Until there is a name, and when there never is one, the heading says
+  // what kind of page it is: it is never empty (WCAG 1.3.1).
+  it('has a page heading without the endpoint', async () => {
+    Object.defineProperty(component.cfEndpointService, 'endpoint', { value: signal(undefined) });
+    const page = TestBed.createComponent(CloudFoundryTabsBaseComponent);
+    await page.whenStable();
+    expect(pageHeading(page)).toBe('Cloud Foundry');
+  });
+
+  // An address that names no registered endpoint: the page failed to render.
+  it('has no favorite when the endpoint is not known', () => {
+    Object.defineProperty(TestBed.inject(EndpointsService), 'endpoints', { value: signal({}) });
+    const page = TestBed.createComponent(CloudFoundryTabsBaseComponent).componentInstance;
+    expect(page.favorite()).toBeNull();
   });
 
   // #6126: every tab offers the CF CLI menu in the sub-nav row.

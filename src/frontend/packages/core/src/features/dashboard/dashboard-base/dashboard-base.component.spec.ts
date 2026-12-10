@@ -376,6 +376,11 @@ describe('DashboardBaseComponent', () => {
       expect(link()!.compareDocumentPosition(root().querySelector('app-show-page-header')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     });
 
+    it('is in a landmark of its own, and no F6 region', () => {
+      expect(link()!.closest('nav')?.getAttribute('aria-label')).toBe('Skip links');
+      expect(link()!.closest('[data-keyboard-region]')).toBeNull();
+    });
+
     it('moves focus into the side menu when used', () => {
       link()!.click();
       expect(root().querySelector('#main-nav-drawer')!.contains(document.activeElement)).toBe(true);
@@ -421,6 +426,17 @@ describe('DashboardBaseComponent', () => {
       link.click();
       expect(document.activeElement).toBe(root().querySelector('main#main-content'));
     });
+  });
+
+  // The bar sits outside main: unnamed, its content was in no landmark, and
+  // the tab's name looked like a heading without being one (WCAG 1.3.1).
+  it('puts the sub-nav bar in a named region with the tab name as its heading', async () => {
+    vi.spyOn(TestBed.inject(Router), 'isActive').mockReturnValue(true);
+    TestBed.inject(TabNavService).setTabs([{ label: 'Summary', link: '/applications/cf/app/summary' }]);
+    await fixture.whenStable();
+    const bar = fixture.nativeElement.querySelector('section[data-keyboard-region="action-bar"]') as HTMLElement;
+    expect(bar?.getAttribute('aria-label')).toBe('Page actions');
+    expect(bar.querySelector('h2')?.textContent?.trim()).toBe('Summary');
   });
 
   // WCAG 2.1.1 / 4.1.2: a breadcrumb that leads somewhere was a span with
