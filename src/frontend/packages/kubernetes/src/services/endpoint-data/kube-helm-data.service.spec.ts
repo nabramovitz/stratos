@@ -12,6 +12,9 @@ import { HelmInstallPayload, HelmUpgradePayload } from './kube-types';
 const RELEASES_URL = '/pp/v1/helm/releases';
 const CHARTS_URL = '/pp/v1/chartsvc/v1/charts';
 
+// Lets the pending promise callbacks run.
+const settle = () => new Promise<void>(resolve => setTimeout(resolve));
+
 describe('KubeHelmDataService', () => {
   let svc: KubeHelmDataService;
   let httpMock: HttpTestingController;
@@ -160,6 +163,91 @@ describe('KubeHelmDataService', () => {
     await Promise.resolve();
     httpMock.expectOne(RELEASES_URL).flush({});
     await promise;
+  });
+
+  // The releases request spans every connected cluster and answers with the
+  // slowest, so a write must not wait for it.
+  describe('a write is done once the server accepts it, before the releases reload', () => {
+    const install: HelmInstallPayload = {
+      endpoint: 'kube-1',
+      releaseName: 'rel-a',
+      releaseNamespace: 'ns1',
+      values: '{}',
+      chart: { name: 'nginx', repo: 'bitnami', version: '1.0.0' },
+      monocularEndpoint: null,
+      chartUrl: 'http://example/nginx-1.0.0.tgz',
+    };
+    const upgrade: HelmUpgradePayload = {
+      values: '{}',
+      chart: { name: 'nginx', repo: 'bitnami', version: '2.0.0' },
+      monocularEndpoint: null,
+      chartUrl: 'http://example/nginx-2.0.0.tgz',
+    };
+
+    it.each([
+      ['install', '/pp/v1/helm/install', () => svc.install(install)],
+      ['upgrade', '/pp/v1/helm/releases/kube-1/ns1/rel-a', () => svc.upgrade('kube-1', 'ns1', 'rel-a', upgrade)],
+      ['delete', '/pp/v1/helm/releases/kube-1/ns1/rel-a', () => svc.delete('kube-1', 'ns1', 'rel-a')],
+    ] as const)('%s', async (_name, url, write) => {
+      let done = false;
+      const promise = write().then(() => { done = true; });
+      httpMock.expectOne(url).flush(null);
+      await settle();
+      const reload = httpMock.expectOne(RELEASES_URL);
+      const doneBeforeReload = done;
+      reload.flush({});
+      await promise;
+
+      expect(doneBeforeReload).toBe(true);
+    });
+  });
+
+  describe('a releases reload asked for while one runs replaces it', () => {
+    const listed = { 'kube-1': [{ name: 'rel-a', namespace: 'ns1', info: { status: 'deployed' }, chart: { metadata: {} } }] };
+
+    // Deletes rel-a while a list read before the delete is on the wire;
+    // returns that older request and the reload the delete asked for.
+    async function deleteDuringLoad() {
+      const older = svc.loadReleases();
+      const olderReq = httpMock.expectOne(RELEASES_URL);
+      const deleted = svc.delete('kube-1', 'ns1', 'rel-a');
+      httpMock.expectOne('/pp/v1/helm/releases/kube-1/ns1/rel-a').flush(null);
+      await settle();
+      const reloads = httpMock.match(RELEASES_URL);
+      return { older, olderReq, deleted, reloads };
+    }
+
+    it('keeps a deleted release out when the older list arrives last', async () => {
+      const { older, olderReq, deleted, reloads } = await deleteDuringLoad();
+      reloads.forEach(r => r.flush({}));
+      olderReq.flush(listed);
+      await Promise.all([older, deleted]);
+
+      expect(reloads).toHaveLength(1);
+      expect(svc.allReleases()()).toEqual([]);
+    });
+
+    it('stays loading until the newer list arrives', async () => {
+      const { older, olderReq, deleted, reloads } = await deleteDuringLoad();
+      olderReq.flush(listed);
+      await older;
+      expect(svc.isLoadingReleases()()).toBe(true);
+      expect(svc.allReleases()()).toEqual([]);
+
+      reloads.forEach(r => r.flush({}));
+      await deleted;
+      await settle();
+      expect(svc.isLoadingReleases()()).toBe(false);
+    });
+
+    it('ignores the older request\'s failure', async () => {
+      const { older, olderReq, deleted, reloads } = await deleteDuringLoad();
+      reloads.forEach(r => r.flush({}));
+      olderReq.flush('boom', { status: 500, statusText: 'Server Error' });
+      await Promise.all([older, deleted]);
+
+      expect(svc.releaseErrors()()).toEqual([]);
+    });
   });
 
   it('records an error if loadReleases fails', async () => {

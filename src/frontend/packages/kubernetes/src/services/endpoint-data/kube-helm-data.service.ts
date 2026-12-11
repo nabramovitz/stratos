@@ -51,6 +51,8 @@ export class KubeHelmDataService {
   private readonly _releasesLoading = signal<boolean>(false);
   private readonly _releasesLastFetched = signal<Date | null>(null);
   private readonly _releaseErrors = signal<StratosError[]>([]);
+  // Number of the newest releases load; an older one drops its response.
+  private releasesLoad = 0;
 
   // --- Charts state ---
   private readonly _charts = signal<MonocularChart[]>([]);
@@ -121,8 +123,11 @@ export class KubeHelmDataService {
   // returns a dict keyed by endpoint guid. An endpoint evicted while the
   // request was on the wire is dropped from the response: its releases
   // were read with the old credentials.
+  //
+  // A load asked for while another runs replaces it: the older list may
+  // have been read before the write that asked for the newer one.
   async loadReleases(): Promise<void> {
-    if (this._releasesLoading()) return;
+    const load = ++this.releasesLoad;
     this._releasesLoading.set(true);
     this._releaseErrors.set([]);
     const live = this.eviction.currentAny();
@@ -130,6 +135,7 @@ export class KubeHelmDataService {
       const resp = await firstValueFrom(
         this.http.get<Record<string, unknown>>('/pp/v1/helm/releases'),
       );
+      if (load !== this.releasesLoad) return;
       const all: HelmRelease[] = [];
       Object.keys(resp ?? {}).forEach(endpointId => {
         const list = resp[endpointId];
@@ -153,9 +159,9 @@ export class KubeHelmDataService {
       this._releases.set(all);
       this._releasesLastFetched.set(new Date());
     } catch (err) {
-      this.recordError(this._releaseErrors, err, 'helm-releases');
+      if (load === this.releasesLoad) this.recordError(this._releaseErrors, err, 'helm-releases');
     } finally {
-      this._releasesLoading.set(false);
+      if (load === this.releasesLoad) this._releasesLoading.set(false);
     }
   }
 
@@ -198,13 +204,15 @@ export class KubeHelmDataService {
   //
   // The dialogs invoke these directly — no Store dispatch. Each method
   // is idempotent in the sense that it always re-fetches the release
-  // list on success so the local cache reflects reality. Errors bubble
-  // back to the caller as rejected promises with a normalized message.
+  // list on success so the local cache reflects reality. The re-fetch
+  // runs in the background: it waits for every connected cluster, and
+  // the write is already done. Errors bubble back to the caller as
+  // rejected promises with a normalized message.
 
   async install(payload: HelmInstallPayload): Promise<void> {
     try {
       await firstValueFrom(this.http.post('/pp/v1/helm/install', payload));
-      await this.loadReleases();
+      void this.loadReleases();
     } catch (err) {
       throw new Error(this.errorMessage(err, 'Failed to install helm chart'), { cause: err });
     }
@@ -219,7 +227,7 @@ export class KubeHelmDataService {
     const url = `/pp/v1/helm/releases/${kubeGuid}/${namespace}/${name}`;
     try {
       await firstValueFrom(this.http.post(url, payload));
-      await this.loadReleases();
+      void this.loadReleases();
     } catch (err) {
       throw new Error(this.errorMessage(err, 'Failed to upgrade helm release'), { cause: err });
     }
@@ -234,7 +242,7 @@ export class KubeHelmDataService {
       this._releases.update(curr =>
         curr.filter(r => !(r.endpointId === kubeGuid && r.namespace === namespace && r.name === name)),
       );
-      await this.loadReleases();
+      void this.loadReleases();
     } catch (err) {
       throw new Error(this.errorMessage(err, 'Failed to delete helm release'), { cause: err });
     }

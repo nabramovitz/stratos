@@ -10,6 +10,7 @@
 | @types/node                                    | 26.6.6       | 26.6.12      |
 | baseline-browser-mapping                       | 2.11.39      | 2.11.43      |
 | chart.js                                       | 4.6.1        | 4.6.3        |
+| css-what                                       | 8.0.0        | 8.1.0        |
 | eslint                                         | 10.15.0      | 10.16.0      |
 | glob                                           | 14.0.6       | 15.0.3       |
 | js-yaml                                        | 5.5.0        | 5.6.0        |
@@ -53,6 +54,10 @@
 | [GHSA-57p9-mwjh-ccg7] | Memory exhaustion from a chart archive with too many entries              |
 | [GHSA-93vf-7wpc-3qjq] | Memory exhaustion and limited blind SSRF through a chart schema's `$ref`  |
 | [GHSA-h9jf-x595-f46h] | Memory exhaustion from deeply nested or wide subchart archives            |
+
+- Indirect packages of the build, the tests and the docs site moved to
+  versions with fixes. This clears every known advisory from the docs
+  site, and all but six from the main lockfile, none critical.
 
 [GHSA-57p9-mwjh-ccg7]: https://github.com/helm/helm/security/advisories/GHSA-57p9-mwjh-ccg7
 [GHSA-93vf-7wpc-3qjq]: https://github.com/helm/helm/security/advisories/GHSA-93vf-7wpc-3qjq
