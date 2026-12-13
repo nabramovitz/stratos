@@ -432,6 +432,11 @@ router-outlet + * {
     }
   }
 
+  /* The buttons of a page's header, on a small or much enlarged screen. */
+  .page-header-right {
+    @apply max-md:flex-wrap;
+  }
+
   /* Danger Button */
   .btn-danger {
     @apply shadow-sm;
@@ -440,7 +445,8 @@ router-outlet + * {
 
     &:hover:not(:disabled, [aria-disabled="true"]) {
       @apply shadow-md;
-      background-color: color-mix(in srgb, var(--color-danger) 90%, black);
+      // Lighter, not darker: the text on it is dark.
+      background-color: color-mix(in srgb, var(--color-danger) 90%, white);
       transform: translateY(-1px);
     }
 

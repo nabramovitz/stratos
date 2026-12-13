@@ -1,4 +1,4 @@
-<div class="flex flex-col h-full min-h-0 border border-content-border rounded bg-content-bg">
+<div class="flex flex-col h-full min-h-0 tight:h-auto tight:min-h-full border border-content-border rounded bg-content-bg">
   <span class="sr-only" role="status" data-test="result-status">{{ resultStatus() }}</span>
 
   <!-- Toolbar -->
@@ -6,7 +6,7 @@
 
     @if (config().filterDropdowns) {
       @for (dd of config().filterDropdowns; track dd.label) {
-        <label class="flex items-center gap-2 text-sm text-content-muted" [attr.for]="'dropdown-' + dd.label" [attr.data-test]="'dropdown-' + dd.label">
+        <label class="flex items-center gap-2 max-w-full text-sm text-content-muted" [attr.for]="'dropdown-' + dd.label" [attr.data-test]="'dropdown-' + dd.label">
           <span>{{ dd.label }}:</span>
           <select
             [attr.id]="'dropdown-' + dd.label"
@@ -14,7 +14,7 @@
             (mousedown)="dd.onOpen?.()"
             (focus)="dd.onOpen?.()"
             (change)="onDropdownChange(dd, $any($event.target).value)"
-            class="px-2 py-1 border border-input-border rounded bg-content-bg text-content-text disabled:opacity-40 disabled:cursor-not-allowed">
+            class="min-w-0 px-2 py-1 border border-input-border rounded bg-content-bg text-content-text disabled:opacity-40 disabled:cursor-not-allowed">
             @for (opt of dd.options(); track opt.value ?? opt.label) {
               <option [value]="opt.value ?? ''" [selected]="(opt.value ?? '') === (dd.selected() ?? '')">{{ opt.label }}</option>
             }
@@ -236,7 +236,7 @@
     }
 
     @if (config().viewMode && config().viewMode!() === 'card' && config().sort && sortableColumns().length > 0) {
-      <div data-test="sort-controls" class="flex items-center gap-1 text-sm text-content-muted">
+      <div data-test="sort-controls" class="flex max-md:flex-wrap items-center gap-1 text-sm text-content-muted">
         <span>Sort:</span>
         <select
           aria-label="Sort"
@@ -266,7 +266,7 @@
           [class.text-content-muted]="!config().sort!().caseSensitive"
           [class.bg-primary-50]="config().sort!().caseSensitive"
           [class.border-primary-500]="config().sort!().caseSensitive"
-          [class.text-primary-700]="config().sort!().caseSensitive"
+          [class.text-primary-800]="config().sort!().caseSensitive"
           [class.dark:bg-primary-900]="config().sort!().caseSensitive"
           [class.dark:text-primary-300]="config().sort!().caseSensitive">Aa</button>
       </div>

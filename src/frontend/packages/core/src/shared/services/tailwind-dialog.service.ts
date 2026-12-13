@@ -136,6 +136,7 @@ export class TailwindDialogService {
 
   private openDialogs: HTMLElement[] = [];
   private static baseZIndex = 1000;
+  private static headingCount = 0;
 
   open<T, D = any, R = any>(
     component: Type<T>,
@@ -186,6 +187,7 @@ export class TailwindDialogService {
     // (bindings such as [disabled] not yet applied). After the insert, so
     // lifecycle hooks still see the dialog in the document.
     componentRef.changeDetectorRef.detectChanges();
+    this.nameByHeading(dialogContainer);
 
     // Set up event listeners
     this.setupEventListeners(dialogContainer, dialogRef, config);
@@ -197,7 +199,11 @@ export class TailwindDialogService {
       // Resize/drag are wired here (after first layout) so the panel can be
       // measured and pinned to a fixed viewport position.
       if (config?.resizable || config?.draggable !== false) {
-        this.setupResizableDraggable(dialogContainer, config ?? {});
+        const pin = this.setupResizableDraggable(dialogContainer, config ?? {});
+        if (pin) {
+          window.addEventListener('resize', pin);
+          dialogRef.afterClosed().subscribe(() => window.removeEventListener('resize', pin));
+        }
       }
       dialogRef._emitOpened();
       // ZONELESS: Trigger change detection after dialog is fully opened
@@ -385,6 +391,17 @@ export class TailwindDialogService {
     return overlay;
   }
 
+  // A dialog without a name of its own is called what its heading says.
+  private nameByHeading(dialogContainer: HTMLElement): void {
+    const dialog = dialogContainer.querySelector('[role="dialog"]');
+    const heading = dialog?.querySelector('h1, h2, h3');
+    if (!dialog || !heading || dialog.hasAttribute('aria-label') || dialog.hasAttribute('aria-labelledby')) {
+      return;
+    }
+    heading.id ||= `dialog-heading-${++TailwindDialogService.headingCount}`;
+    dialog.setAttribute('aria-labelledby', heading.id);
+  }
+
   private setupEventListeners<T, R>(
     dialogContainer: HTMLElement,
     dialogRef: TailwindDialogRefImpl<T, R>,
@@ -452,10 +469,13 @@ export class TailwindDialogService {
    * panel is created imperatively (document.createElement), so an Angular
    * directive can't decorate it. Mouse events (not pointer) keep it testable
    * in jsdom, which lacks setPointerCapture.
+   *
+   * Returns what pins the panel again, for a window that changes size: a turn
+   * of the phone or a zoom would leave it partly out of view.
    */
-  private setupResizableDraggable(dialogContainer: HTMLElement, config: TailwindDialogConfig): void {
+  private setupResizableDraggable(dialogContainer: HTMLElement, config: TailwindDialogConfig): (() => void) | undefined {
     const panel = dialogContainer.querySelector('[role="dialog"]') as HTMLElement;
-    if (!panel) return;
+    if (!panel) return undefined;
 
     // Drag is on unless explicitly disabled, but only takes effect when the
     // template marks a handle. A dialog with neither resize nor a handle is
@@ -463,15 +483,24 @@ export class TailwindDialogService {
     const handle = config.draggable !== false
       ? panel.querySelector('[data-dialog-drag-handle]') as HTMLElement
       : null;
-    if (!config.resizable && !handle) return;
+    if (!config.resizable && !handle) return undefined;
 
     // Pin to current position so resize/drag have a stable origin. The panel
     // was flex-centered; reuse that measured rect as the fixed start point.
-    const rect = panel.getBoundingClientRect();
-    panel.style.position = 'fixed';
-    panel.style.margin = '0';
-    panel.style.left = `${rect.left}px`;
-    panel.style.top = `${rect.top}px`;
+    const pinToCentre = () => {
+      Object.assign(panel.style, { position: '', margin: '', left: '', top: '', maxWidth: config.maxWidth ?? '', maxHeight: config.maxHeight ?? '' });
+      const rect = panel.getBoundingClientRect();
+      // Centred, it shrank to a window narrower than its own width; pinned,
+      // it does not, and its right side would be out of view.
+      const maxWidth = getComputedStyle(panel).maxWidth;
+      const fits = window.innerWidth - rect.left - Math.min(rect.left, 16);
+      panel.style.maxWidth = `${Math.min(/px$/.test(maxWidth) ? parseFloat(maxWidth) : Infinity, fits)}px`;
+      panel.style.position = 'fixed';
+      panel.style.margin = '0';
+      panel.style.left = `${rect.left}px`;
+      panel.style.top = `${rect.top}px`;
+    };
+    pinToCentre();
 
     // Cap the panel at the viewport edge from its pinned top-left. The panel
     // is pinned where it was centred at open, and content arriving later (a
@@ -551,6 +580,11 @@ export class TailwindDialogService {
         e.preventDefault();
       });
     }
+
+    return () => {
+      pinToCentre();
+      clampSizeToViewport();
+    };
   }
 
   private setupFocusTrap(dialogContainer: HTMLElement): void {
