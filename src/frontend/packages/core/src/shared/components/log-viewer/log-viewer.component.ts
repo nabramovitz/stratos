@@ -1,5 +1,5 @@
 import { CommonModule } from '@angular/common';
-import { ChangeDetectionStrategy, Component, ElementRef, OnDestroy, OnInit, effect, input, signal, untracked, viewChild } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ElementRef, OnDestroy, OnInit, effect, inject, input, signal, untracked, viewChild } from '@angular/core';
 import {
   BehaviorSubject,
   combineLatest as observableCombineLatest,
@@ -27,6 +27,7 @@ import {
 } from 'rxjs/operators';
 
 import { KEEP_CLASS_ATTRIBUTE, setSanitizedHTML } from '../../../core/browser-helper';
+import { DashboardDataService } from '../../../core/dashboard-data.service';
 import { AnsiColors } from './ansi-colors';
 
 interface LogStreamMessage {
@@ -57,6 +58,9 @@ export class LogViewerComponent implements OnInit, OnDestroy {
   readonly filter = input<(a: any) => void>();
 
   readonly status = input<Observable<number>>();
+
+  // Names the scrolling region; a page with two viewers names each one
+  readonly label = input('Log');
 
   // How many times the parent retries before it reports the stream failed
   readonly maxReconnectAttempts = input(5);
@@ -100,7 +104,8 @@ export class LogViewerComponent implements OnInit, OnDestroy {
   private connectionAttempts = 0;
   private lastConnectionError: ConnectionErrorInfo | null = null;
 
-  public maxLogLines = 1000;
+  // Lines kept before the oldest are dropped: the user's Local Settings value.
+  private readonly dashboardData = inject(DashboardDataService);
   public isHighThroughput$!: Observable<boolean>;
   public isLocked$!: Observable<boolean>;
   public readonly statusMessage = signal<LogStreamMessage>({ message: '' });
@@ -264,14 +269,25 @@ export class LogViewerComponent implements OnInit, OnDestroy {
                 }
               })
               .join('');
+            // Drop the oldest batches until the window fits; a loop, so a
+            // lowered setting takes effect on the next batch. The last removed
+            // element is reused for the new batch.
             let removedElement;
-            if (this.logLinesCount > this.maxLogLines) {
-              removedElement = this.binElement();
+            const maxLogLines = this.dashboardData.logViewerMaxLines();
+            while (this.logLinesCount > maxLogLines) {
+              const binned = this.binElement();
+              if (!binned) {
+                break;
+              }
+              removedElement = binned;
             }
             const ele =
               removedElement || (document.createElement('div') as HTMLDivElement);
+            // A reused element still carries the count of the batch it held.
             if (logs.length > 1) {
               ele.setAttribute(this.countAttribute, '' + logs.length);
+            } else {
+              ele.removeAttribute(this.countAttribute);
             }
             setSanitizedHTML(ele, elementString, KEEP_CLASS_ATTRIBUTE);
             contentElement.append(ele);

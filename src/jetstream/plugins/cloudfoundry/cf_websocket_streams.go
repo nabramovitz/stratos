@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,35 @@ import (
 
 func (c *CloudFoundrySpecification) appStream(echoContext *echo.Context) error {
 	return c.commonStreamHandler(echoContext, appStreamHandler)
+}
+
+// recentLogs answers with up to ?lines= of an app's newest log lines from
+// log-cache, oldest first, as the same JSON messages the log stream sends.
+// It recovers lines that scrolled out of a log viewer's window.
+func (c *CloudFoundrySpecification) recentLogs(echoContext *echo.Context) error {
+	ac, err := c.openNoaaConsumer(echoContext)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ac.consumer.Close() }()
+
+	messages := []*events.LogMessage{}
+	collect := func(msg *events.LogMessage) { messages = append(messages, msg) }
+	lines := recentLogsLines(echoContext.QueryParam("lines"))
+	if err := relayRecentLogs(collect, ac, echoContext.Param("appGuid"), lines); err != nil {
+		return echo.NewHTTPError(http.StatusBadGateway, err.Error())
+	}
+	return echoContext.JSON(http.StatusOK, messages)
+}
+
+// recentLogsLines bounds ?lines= like the log viewer's lines setting:
+// 100 to 10,000, and 1000 when it is missing or not a number.
+func recentLogsLines(q string) int {
+	n, err := strconv.Atoi(q)
+	if err != nil {
+		return recentLogsPage
+	}
+	return min(10_000, max(100, n))
 }
 
 func (c *CloudFoundrySpecification) firehose(echoContext *echo.Context) error {
@@ -141,11 +171,14 @@ func (c *CloudFoundrySpecification) openNoaaConsumer(echoContext *echo.Context) 
 	slog.Debug("Creating the Noaa consumer", "doppler", dopplerAddress)
 	ac.consumer = consumer.New(dopplerAddress, dopplerTLSConfig(cnsiRecord), http.ProxyFromEnvironment)
 
-	//Open a LogCache client to the log cache endpoint
-	logCacheUrl := strings.Replace(cnsiRecord.APIEndpoint.String(), "api.sys.", "log-cache.sys.", 1)
+	// Open a LogCache client to the log cache endpoint, with the endpoint's
+	// TLS settings (skip validation, CA certificate) like every other call.
+	httpClient := c.portalProxy.GetHttpClient(cnsiRecord.SkipSSLValidation, cnsiRecord.CACert)
+	apiEndpoint := cnsiRecord.APIEndpoint.String()
+	logCacheUrl := logCacheAddress(apiEndpoint, apiRootLogCacheLink(&httpClient, apiEndpoint))
 	slog.Debug("Creating the LogCache client", "url", logCacheUrl)
 	ac.logCacheClient = logcache.NewClient(logCacheUrl, logcache.WithHTTPClient(
-		NewLogCacheHttpClient(func() string {
+		NewLogCacheHttpClient(&httpClient, func() string {
 			return ac.authToken
 		})),
 	)
@@ -153,37 +186,93 @@ func (c *CloudFoundrySpecification) openNoaaConsumer(echoContext *echo.Context) 
 	return ac, nil
 }
 
-// Attempts to relay the recent logs, if we get an unauthorized error we will refresh the auth token and retry once
-func relayRecentLogsFromCache(relay func(msg *events.LogMessage), ac *AuthorizedConsumer, appGUID string) error {
-	logLineRequestCount := 1000
-	var envelopes []*loggregator_v2.Envelope
-	var err error
+// logCacheAddress returns where log-cache answers for an endpoint: the API
+// root's log_cache link. Swapping "api.sys." for "log-cache.sys." is only a
+// fallback for a root without the link; it misses any system domain that is
+// not named "sys", such as api.system.<domain>.
+func logCacheAddress(apiEndpoint, rootLink string) string {
+	if rootLink != "" {
+		return rootLink
+	}
+	return strings.Replace(apiEndpoint, "api.sys.", "log-cache.sys.", 1)
+}
 
-	for logLineRequestCount >= 1 {
-		envelopes, err = ac.logCacheClient.Read(
-			context.Background(),
-			appGUID,
-			time.Time{},
+// apiRootLogCacheLink reads the log_cache link from the endpoint's API root,
+// or returns "" when the root cannot be read.
+func apiRootLogCacheLink(h *http.Client, apiEndpoint string) string {
+	res, err := h.Get(apiEndpoint)
+	if err != nil {
+		slog.Debug("Cannot read the API root for the log-cache link", "api", apiEndpoint, "err", err)
+		return ""
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		slog.Debug("Cannot read the API root for the log-cache link", "api", apiEndpoint, "status", res.StatusCode)
+		return ""
+	}
+	var root api.ApiRoot
+	if err := json.NewDecoder(res.Body).Decode(&root); err != nil {
+		slog.Debug("Cannot decode the API root for the log-cache link", "api", apiEndpoint, "err", err)
+		return ""
+	}
+	return root.Links.LogCache.Href
+}
+
+// recentLogsPage is the most lines log-cache returns for one read.
+const recentLogsPage = 1000
+
+// relayRecentLogs relays up to lines of an app's newest log lines from
+// log-cache, oldest first. Like `cf logs --recent` it reads newest first,
+// and it pages back until it has the lines or log-cache runs out. A 429
+// means the response was too large, so the page is halved, as `cf logs`
+// does; a 401 refreshes the token once.
+func relayRecentLogs(relay func(msg *events.LogMessage), ac *AuthorizedConsumer, appGUID string, lines int) error {
+	var envelopes []*loggregator_v2.Envelope
+	page := recentLogsPage
+	refreshed := false
+	var end time.Time
+	for len(envelopes) < lines {
+		asked := min(page, lines-len(envelopes))
+		opts := []logcache.ReadOption{
 			logcache.WithEnvelopeTypes(logcache_v1.EnvelopeType_LOG),
-			logcache.WithLimit(logLineRequestCount),
-		)
-		if err != nil && err.Error() == "unexpected status code 429" {
-			err = ac.refreshToken()
-			if err != nil {
+			logcache.WithLimit(asked),
+			logcache.WithDescending(),
+		}
+		if !end.IsZero() {
+			// end_time is exclusive: the next page starts below the
+			// oldest line read so far.
+			opts = append(opts, logcache.WithEndTime(end))
+		}
+		batch, err := ac.logCacheClient.Read(context.Background(), appGUID, time.Time{}, opts...)
+		switch {
+		case err == nil:
+		case err.Error() == "unexpected status code 429" && page > 1:
+			page /= 2
+			continue
+		case err.Error() == "unexpected status code 401" && !refreshed:
+			if err := ac.refreshToken(); err != nil {
 				return fmt.Errorf("cannot refresh token when reading from cache again cause %v", err)
 			}
-			err = nil
+			refreshed = true
 			continue
+		default:
+			return fmt.Errorf("failed to retrieve logs from Log Cache: %s", err)
 		}
-		if err == nil || err.Error() != "unexpected status code 429" {
+		if len(batch) == 0 {
 			break
 		}
-		logLineRequestCount /= 2
-	}
-	if err != nil {
-		return fmt.Errorf("failed to retrieve logs from Log Cache: %s", err)
+		envelopes = append(envelopes, batch...)
+		oldest := time.Unix(0, batch[len(batch)-1].GetTimestamp())
+		// A short page means log-cache has nothing older; an end that
+		// does not move back would read the same page again.
+		if len(batch) < asked || (!end.IsZero() && !oldest.Before(end)) {
+			break
+		}
+		end = oldest
 	}
 
+	// Relay oldest first, so the live stream continues where these end.
+	slices.Reverse(envelopes)
 	for _, envelope := range envelopes {
 		logEnvelope, ok := envelope.GetMessage().(*loggregator_v2.Envelope_Log)
 		if !ok {
@@ -209,7 +298,7 @@ func relayRecentLogsFromCache(relay func(msg *events.LogMessage), ac *Authorized
 		})
 	}
 
-	return err
+	return nil
 }
 
 func drainErrors(errorChan <-chan error) {
@@ -258,7 +347,7 @@ func appStreamHandler(echoContext *echo.Context, ac *AuthorizedConsumer, clientW
 	 *      https://github.com/cloudfoundry/stratos/issues/5037
 	 *   2. Stream subsequent logs as before
 	 */
-	err := relayRecentLogsFromCache(relayLogMsg, ac, appGUID)
+	err := relayRecentLogs(relayLogMsg, ac, appGUID, recentLogsPage)
 	if err != nil {
 		slog.Error("Cannot relay the recent logs via the cache", "app", appGUID, "err", err)
 	}
