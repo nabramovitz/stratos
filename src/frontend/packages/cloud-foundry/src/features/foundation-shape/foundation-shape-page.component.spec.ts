@@ -1,5 +1,6 @@
 import { provideZonelessChangeDetection, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
 import { ConfirmationDialogService, EndpointsSignalService } from '@stratosui/core';
 import { EndpointModel } from '@stratosui/store';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -138,6 +139,7 @@ describe('FoundationShapePageComponent', () => {
       imports: [FoundationShapePageComponent],
       providers: [
         provideZonelessChangeDetection(),
+        provideRouter([]),
         {
           provide: EndpointsSignalService,
           useValue: { connectedEndpoints: (endpoints = signal<EndpointModel[]>([cfEndpoint, nonCfEndpoint])) },
@@ -505,6 +507,129 @@ describe('FoundationShapePageComponent', () => {
       expect(payload?.drains['services']).toBe('2026-08-01T10:00:00.000Z');
       // 1 instance loaded against a session count of 3 — a prefix, and it says so.
       expect(payload?.truncated).toEqual(['service_instances']);
+    });
+  });
+
+  describe('leaderboards', () => {
+    const root = () => fixture.nativeElement as HTMLElement;
+    const lists = () => [...root().querySelectorAll('[data-test="shape-leaderboards"] table')];
+
+    it('shows no named lists to a user who is not a CF admin', async () => {
+      expect(root().querySelector('[data-test="shape-leaderboards"]')).toBeNull();
+      expect(root().querySelector('[data-test="show-top"]')).toBeNull();
+    });
+
+    it('shows the five ranked lists, linked, to a CF admin', async () => {
+      endpoints.set([adminCfEndpoint]);
+      await fixture.whenStable();
+      expect(lists()).toHaveLength(5);
+      const first = lists()[0].querySelector('a');
+      expect(first?.textContent?.trim()).toBe('org-o1');
+      expect(first?.getAttribute('href')).toBe('/cloud-foundry/cf-1/organizations/o1');
+    });
+
+    it('defaults the depth to ten and offers 10, 25, 50 and All', async () => {
+      endpoints.set([adminCfEndpoint]);
+      await fixture.whenStable();
+      const select = root().querySelector<HTMLSelectElement>('[data-test="show-top"]');
+      expect(select?.value).toBe('10');
+      expect([...(select?.options ?? [])].map(o => o.textContent?.trim())).toEqual(['10', '25', '50', 'All']);
+    });
+
+    it('caps each list at the chosen depth and says how many it hides', async () => {
+      endpoints.set([adminCfEndpoint]);
+      const svc = dataService('cf-1');
+      svc.apps.set(Array.from({ length: 12 }, (_, i) =>
+        app(`a${i}`, { spaceGuid: 's1', orgGuid: 'o1', memory: 100 + i, instances: 1 })));
+      await fixture.whenStable();
+      const appRows = () => lists()[4].querySelectorAll('tbody tr').length;
+      expect(appRows()).toBe(10);
+      expect(root().textContent).toContain('showing 10 of 12');
+
+      const select = root().querySelector<HTMLSelectElement>('[data-test="show-top"]');
+      if (!select) {
+        throw new Error('no depth control');
+      }
+      select.value = 'all';
+      select.dispatchEvent(new Event('change'));
+      await fixture.whenStable();
+      expect(appRows()).toBe(12);
+    });
+
+    it('names the holder on each concentration tile and links to it, for a CF admin', async () => {
+      endpoints.set([adminCfEndpoint]);
+      await fixture.whenStable();
+      const holders = [...root().querySelectorAll<HTMLAnchorElement>('[data-test="shape-concentration"] a')];
+      expect(holders.map(a => a.textContent?.trim())).toEqual(['space-s1', 'org-o1', 'org-o1']);
+      expect(holders[0].getAttribute('href')).toBe('/cloud-foundry/cf-1/organizations/o1/spaces/s1/summary');
+    });
+
+    it('leaves the tiles as plain text for a user who is not a CF admin', () => {
+      expect(root().querySelector('[data-test="shape-concentration"] a')).toBeNull();
+      expect(component.concentrationTiles(component.sections()[0]).every(tile => !tile.holder)).toBe(true);
+    });
+
+    describe('dead weight', () => {
+      const deadList = (label: string) =>
+        [...root().querySelectorAll('[data-test="shape-dead-weight"] > *')].find(el => el.textContent?.includes(label));
+
+      beforeEach(async () => {
+        endpoints.set([adminCfEndpoint]);
+        await fixture.whenStable();
+      });
+
+      it('shows count headings, and None for an empty list', () => {
+        // fixture: o2 has no spaces; o2 has no apps; a1 has no routes
+        expect(deadList('Orgs with no spaces')?.textContent).toContain('Orgs with no spaces (1)');
+        expect(deadList('Orgs with no spaces')?.textContent).toContain('org-o2');
+        expect(deadList('Apps with no routes')?.textContent).toContain('(1)');
+      });
+
+      it('says None once nothing is left', async () => {
+        dataService('cf-1').apps.set([app('a9', { spaceGuid: 's1', orgGuid: 'o1', routes: [{ guid: 'r', url: 'x' }] })]);
+        await fixture.whenStable();
+        expect(deadList('Apps with no routes')?.textContent).toContain('None');
+      });
+
+      it('offers the roles measurement, with its cost, until users are measured', () => {
+        const row = deadList('Orgs with no users');
+        expect(row?.textContent).toContain('1 request');
+        findButton(row as HTMLElement, '[data-test="measure-roles-dead"]').click();
+        expect(measure.measureRoles).toHaveBeenCalledWith('cf-1');
+      });
+
+      it('lists orgs with no users once roles are measured', async () => {
+        measure.roles.set(new Map([['cf-1', {
+          fetchedAt: new Date(),
+          users: [user('alice', { orgRoles: [{ orgGuid: 'o1', roles: ['manager'] }] })],
+        } as MeasuredRoles]]));
+        await fixture.whenStable();
+        expect(deadList('Orgs with no users')?.textContent).toContain('org-o2');
+        expect(deadList('Orgs with no users')?.textContent).not.toContain('org-o1');
+      });
+
+      it('needs the services load to name spaces with services but no apps', async () => {
+        expect(deadList('Spaces with service instances')?.textContent).toContain('not loaded');
+        const svc = dataService('cf-1');
+        svc.apps.set([]);
+        svc.servicesDetailsLastFetched.set(new Date('2026-08-01T10:00:00Z'));
+        await fixture.whenStable();
+        expect(deadList('Spaces with service instances')?.textContent).toContain('space-s1');
+        expect(deadList('Spaces with service instances')?.textContent).toContain('1 service instance, no apps');
+        // 1 instance loaded against a session count of 3: the list says it may be missing spaces.
+        expect(deadList('Spaces with service instances')?.textContent).toContain('may be missing spaces');
+
+        svc.serviceInstancesCount.set(1);
+        await fixture.whenStable();
+        expect(deadList('Spaces with service instances')?.textContent).not.toContain('may be missing spaces');
+      });
+
+      it('caps each list at the page depth', async () => {
+        dataService('cf-1').apps.set(Array.from({ length: 12 }, (_, i) =>
+          app(`n${i}`, { spaceGuid: 's1', orgGuid: 'o1' })));
+        await fixture.whenStable();
+        expect(deadList('Apps with no routes')?.querySelectorAll('tbody tr')).toHaveLength(10);
+      });
     });
   });
 });

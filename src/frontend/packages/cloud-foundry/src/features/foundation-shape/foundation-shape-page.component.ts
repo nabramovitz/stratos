@@ -9,6 +9,7 @@ import {
   signal,
   untracked,
 } from '@angular/core';
+import { RouterLink } from '@angular/router';
 import {
   ConfirmationDialogConfig,
   ConfirmationDialogService,
@@ -21,11 +22,13 @@ import writeXlsxFile from 'write-excel-file/browser';
 import { EndpointDataRegistry } from '../../services/endpoint-data/endpoint-data.registry';
 import { EndpointDataService } from '../../services/endpoint-data/endpoint-data.service';
 import { DetailDiffCardComponent } from './detail-diff-card.component';
-import { buildDetailExport, DetailExport } from './detail-export';
+import { buildDetailExport, DetailExport, serviceInstancesTruncated } from './detail-export';
 import { buildDetailWorkbook } from './detail-export-xlsx';
 import { computeSessionShape } from './session-shape';
 import { ShapeCompareCardComponent } from './shape-compare-card.component';
 import { ShapeDistCardComponent } from './shape-dist-card.component';
+import { ShapeDeadWeightListComponent } from './shape-dead-weight-list.component';
+import { ShapeLeaderboardComponent } from './shape-leaderboard.component';
 import { AgnosticExport, BindingRatios, buildBindingRatios, exportMarkdown } from './shape-export';
 import { buildShapeWorkbook } from './shape-export-xlsx';
 import {
@@ -37,10 +40,19 @@ import {
   ShapeMeasureService,
   TOTALS_PROBES,
 } from './shape-measure.service';
+import { DeadWeight, deadWeight } from './shape-dead-weight';
+import { DEFAULT_SHOW_TOP, Leaderboards, rankBoards, RankedRow, SHOW_TOP_OPTIONS } from './shape-rank';
 import { DrainStamp, sectionExportPayload, ShapeSection } from './shape-section';
 import { ShapeShareBarComponent, SharePart } from './shape-share-bar.component';
 
 export type { ShapeSection } from './shape-section';
+
+export interface ConcentrationTile {
+  headline: string | null;
+  detail: string;
+  /** Who holds the largest share; present only where named views are shown. */
+  holder?: { name: string; link: string[] };
+}
 
 /** Human age of a drain timestamp; the ambiguity note in one place. */
 export const ageLabel = (date: Date | null, now: Date): string => {
@@ -75,8 +87,11 @@ const XLSX_OPTIONS = { worker: false };
     DecimalPipe,
     DetailDiffCardComponent,
     InfoCardComponent,
+    RouterLink,
     ShapeCompareCardComponent,
+    ShapeDeadWeightListComponent,
     ShapeDistCardComponent,
+    ShapeLeaderboardComponent,
     ShapeShareBarComponent,
   ],
   templateUrl: './foundation-shape-page.component.html',
@@ -162,6 +177,75 @@ export class FoundationShapePageComponent implements OnDestroy {
       })
       .filter((section): section is ShapeSection => section !== null);
   });
+
+  /**
+   * Named views (leaderboards) follow the rule the named export already
+   * uses: CF admin on that endpoint, and a drain to rank. Computed per
+   * section from the same registry signals the shape reads.
+   */
+  private readonly boards = computed(() => {
+    const byGuid = new Map<string, Leaderboards>();
+    for (const section of this.sections()) {
+      const svc = this.acquired().get(section.guid);
+      if (svc && section.admin && section.hasDrains) {
+        byGuid.set(section.guid, rankBoards(section.guid, svc.orgs(), svc.spaces(), svc.apps()));
+      }
+    }
+    return byGuid;
+  });
+
+  boardsFor(section: ShapeSection): Leaderboards | null {
+    return this.boards().get(section.guid) ?? null;
+  }
+
+  /**
+   * Dead-weight lists, same access rule as the leaderboards. Each input is
+   * passed only once its drain has run, so an unloaded list reads as "not
+   * loaded" rather than "None".
+   */
+  private readonly dead = computed(() => {
+    const byGuid = new Map<string, DeadWeight>();
+    for (const section of this.sections()) {
+      const svc = this.acquired().get(section.guid);
+      if (svc && section.admin && section.hasDrains) {
+        byGuid.set(
+          section.guid,
+          deadWeight({
+            cfGuid: section.guid,
+            orgs: svc.orgs(),
+            ...(section.drains.spaces.fetchedAt !== null && { spaces: svc.spaces() }),
+            ...(section.drains.apps.fetchedAt !== null && { apps: svc.apps() }),
+            ...(this.measure.roles().get(section.guid) && { users: this.measure.roles().get(section.guid)?.users }),
+            ...(svc.servicesDetailsLastFetched() !== null && { serviceInstances: svc.serviceInstances() }),
+          })
+        );
+      }
+    }
+    return byGuid;
+  });
+
+  /** The service-instance load is page-capped: spaces with instances may be missing from the list. */
+  serviceInstancesIncomplete(section: ShapeSection): boolean {
+    const svc = this.acquired().get(section.guid);
+    return !!svc && svc.servicesDetailsLastFetched() !== null &&
+      serviceInstancesTruncated(svc.serviceInstances().length, section.totals.serviceInstances);
+  }
+
+  deadWeightFor(section: ShapeSection): DeadWeight | null {
+    return this.dead().get(section.guid) ?? null;
+  }
+
+  /** Rows per named list, one control for the page; null is "All". */
+  readonly showTop = signal<number | null>(DEFAULT_SHOW_TOP);
+  readonly showTopOptions = SHOW_TOP_OPTIONS.map(depth => ({
+    value: depth === null ? 'all' : String(depth),
+    label: depth === null ? 'All' : String(depth),
+  }));
+  readonly anyNamedViews = computed(() => this.boards().size > 0);
+
+  setShowTop(value: string): void {
+    this.showTop.set(value === 'all' ? null : Number(value));
+  }
 
   age(stamp: DrainStamp): string {
     return ageLabel(stamp.fetchedAt, new Date());
@@ -441,21 +525,30 @@ export class FoundationShapePageComponent implements OnDestroy {
     return [...counts.entries()].map(([label, count]) => ({ label, count }));
   }
 
-  /** Always all three tiles — a missing one shows as such instead of vanishing. */
-  concentrationTiles(section: ShapeSection): { headline: string | null; detail: string }[] {
+  /**
+   * Always all three tiles — a missing one shows as such instead of vanishing.
+   * For a CF admin each tile also names the holder and links to its page.
+   */
+  concentrationTiles(section: ShapeSection): ConcentrationTile[] {
     const shares = section.shape.distributions.top_share;
+    const boards = this.boardsFor(section);
     const tile = (
       share: { largest_holds: number; fraction: number } | null,
       story: (holds: number) => string,
-      emptyStory: string
-    ) =>
+      emptyStory: string,
+      holder?: RankedRow
+    ): ConcentrationTile =>
       share
-        ? { headline: `${(share.fraction * 100).toFixed(1)}%`, detail: story(share.largest_holds) }
+        ? {
+            headline: `${(share.fraction * 100).toFixed(1)}%`,
+            detail: story(share.largest_holds),
+            ...(holder && { holder: { name: holder.name, link: holder.link } }),
+          }
         : { headline: null, detail: `${emptyStory} — no data` };
     return [
-      tile(shares.apps_in_largest_space, holds => `of all apps sit in one space (${holds} apps)`, 'apps in one space'),
-      tile(shares.apps_in_largest_org, holds => `of all apps sit in one org (${holds} apps)`, 'apps in one org'),
-      tile(shares.spaces_in_largest_org, holds => `of all spaces sit in one org (${holds} spaces)`, 'spaces in one org'),
+      tile(shares.apps_in_largest_space, holds => `of all apps sit in one space (${holds} apps)`, 'apps in one space', boards?.spacesByApps[0]),
+      tile(shares.apps_in_largest_org, holds => `of all apps sit in one org (${holds} apps)`, 'apps in one org', boards?.orgsByApps[0]),
+      tile(shares.spaces_in_largest_org, holds => `of all spaces sit in one org (${holds} spaces)`, 'spaces in one org', boards?.orgsBySpaces[0]),
     ];
   }
 }

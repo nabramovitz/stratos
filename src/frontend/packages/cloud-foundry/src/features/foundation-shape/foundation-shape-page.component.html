@@ -29,6 +29,20 @@
     </div>
   }
 
+  @if (anyNamedViews()) {
+    <div class="flex items-center gap-2 text-sm">
+      <label for="shape-show-top" class="text-content-muted">Show top</label>
+      <select id="shape-show-top" data-test="show-top"
+        class="px-2 py-1 text-sm rounded border border-content-border bg-content-primary text-content-text"
+        (change)="setShowTop($any($event.target).value)">
+        @for (option of showTopOptions; track option.value) {
+          <option [value]="option.value" [selected]="option.value === (showTop() === null ? 'all' : '' + showTop())">{{ option.label }}</option>
+        }
+      </select>
+      <span class="text-xs text-content-muted">rows in each named list below</span>
+    </div>
+  }
+
   @for (section of sections(); track section.guid) {
     <div class="border border-content-border rounded-lg overflow-hidden">
       <!-- Endpoint bar: collapse toggle, compact stats, compare selection -->
@@ -101,13 +115,16 @@
           <!-- Concentration tiles — always all three, so gaps are visible -->
           <div class="flex flex-wrap gap-6" data-test="shape-concentration">
             @for (tile of concentrationTiles(section); track tile.detail) {
-              <div>
+              <div class="flex flex-col">
                 @if (tile.headline !== null) {
                   <div class="text-lg font-semibold tabular-nums">{{ tile.headline }}</div>
                 } @else {
                   <div class="text-lg font-semibold text-content-muted">&mdash;</div>
                 }
                 <div class="text-xs text-content-muted max-w-44">{{ tile.detail }}</div>
+                @if (tile.holder; as holder) {
+                  <a class="text-xs hover:underline" [routerLink]="holder.link">{{ holder.name }}</a>
+                }
               </div>
             }
           </div>
@@ -150,6 +167,50 @@
               <app-shape-dist-card label="App instances" [d]="d" />
             }
           </div>
+
+          <!-- Named leaderboards: CF admin only, like the named export -->
+          @if (boardsFor(section); as boards) {
+            <div class="grid gap-4 lg:grid-cols-2" data-test="shape-leaderboards">
+              <app-shape-leaderboard label="Orgs by apps" unit="Apps" [rows]="boards.orgsByApps" [depth]="showTop()" />
+              <app-shape-leaderboard label="Orgs by spaces" unit="Spaces" [rows]="boards.orgsBySpaces" [depth]="showTop()" />
+              <app-shape-leaderboard label="Orgs by assigned memory (MB)" unit="Memory MB" [rows]="boards.orgsByMemory" [depth]="showTop()" />
+              <app-shape-leaderboard label="Spaces by apps" unit="Apps" [rows]="boards.spacesByApps" [depth]="showTop()" />
+              <app-shape-leaderboard label="Apps by memory x instances (MB)" unit="Memory MB" [rows]="boards.appsByMemory" [depth]="showTop()" />
+            </div>
+          }
+
+          <!-- Dead weight: named, so CF admin only. Unused buildpacks and
+               untouched quota are not here: the page does not collect that data. -->
+          @if (deadWeightFor(section); as dead) {
+            <div class="grid gap-4 lg:grid-cols-2" data-test="shape-dead-weight">
+              <app-shape-dead-weight-list label="Orgs with no spaces" [rows]="dead.orgsNoSpaces" [depth]="showTop()"
+                unavailable="needs the spaces drain" />
+              <app-shape-dead-weight-list label="Orgs with no apps" [rows]="dead.orgsNoApps" [depth]="showTop()"
+                unavailable="needs the apps drain" />
+              @if (dead.orgsNoUsers) {
+                <app-shape-dead-weight-list label="Orgs with no users" [rows]="dead.orgsNoUsers" [depth]="showTop()" />
+              } @else {
+                <div class="flex flex-col gap-1">
+                  <div class="text-xs font-semibold uppercase tracking-wider text-content-muted">Orgs with no users</div>
+                  <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-content-muted">
+                    <span>needs the users &amp; roles measurement ({{ measure.rolesCost() }})</span>
+                    <button data-test="measure-roles-dead" type="button"
+                      class="px-2.5 py-1 text-xs font-medium rounded border border-content-border text-content-text hover:bg-content-secondary transition-colors disabled:opacity-50"
+                      [disabled]="measuring(section, 'roles')"
+                      (click)="measure.measureRoles(section.guid)">
+                      @if (measuring(section, 'roles')) { Measuring&hellip; } @else { Measure }
+                    </button>
+                  </div>
+                </div>
+              }
+              <app-shape-dead-weight-list label="Apps with no routes" [rows]="dead.appsNoRoutes" [depth]="showTop()"
+                unavailable="needs the apps drain" />
+              <app-shape-dead-weight-list label="Spaces with service instances but no apps" [rows]="dead.spacesServicesNoApps"
+                [depth]="showTop()"
+                [note]="serviceInstancesIncomplete(section) ? 'Service instances are incomplete (page-capped), so this list may be missing spaces.' : null"
+                unavailable="not loaded: needs the spaces and apps drains and the service instances load" />
+            </div>
+          }
 
           <!-- Stacks -->
           @if (stackChips(section).length > 0) {
