@@ -155,6 +155,72 @@ describe('ShapeMeasureService', () => {
     });
   });
 
+  describe('measureQuotas', () => {
+    const orgUrl = (page: number) => `/pp/v1/cf/organization_quotas/cf-1?per_page=500&page=${page}`;
+    const spaceUrl = (page: number) => `/pp/v1/cf/space_quotas/cf-1?per_page=500&page=${page}`;
+
+    it('states its cost: the two definition lists, usage comes from the apps already loaded', () => {
+      expect(service.quotasCost()).toBe('2 requests, plus 1 per 500 quotas; usage is computed from the apps already loaded');
+    });
+
+    it('records both definition lists, draining every page', () => {
+      service.measureQuotas('cf-1');
+      expect(service.inFlight().has('cf-1:quotas')).toBe(true);
+      service.measureQuotas('cf-1');
+      httpMock.expectOne(orgUrl(1)).flush({ resources: [{ guid: 'q1', name: 'default' }], pagination: { totalPages: 2 } });
+      httpMock.expectOne(orgUrl(2)).flush({ resources: [{ guid: 'q2', name: 'big' }], pagination: { totalPages: 2 } });
+      httpMock.expectOne(spaceUrl(1)).flush({ resources: [{ guid: 'sq1', name: 'small' }], pagination: { totalPages: 1 } });
+      httpMock.verify();
+
+      const measured = service.quotas().get('cf-1');
+      expect(measured?.orgQuotas.map(q => q.guid)).toEqual(['q1', 'q2']);
+      expect(measured?.spaceQuotas.map(q => q.guid)).toEqual(['sq1']);
+      expect(measured?.fetchedAt).toBeInstanceOf(Date);
+      expect(service.inFlight().has('cf-1:quotas')).toBe(false);
+    });
+
+    it('records nothing when either list fails, so a gap never reads as no quotas', () => {
+      service.measureQuotas('cf-1');
+      httpMock.expectOne(orgUrl(1)).flush({ resources: [], pagination: { totalPages: 1 } });
+      httpMock.expectOne(spaceUrl(1)).flush('nope', { status: 500, statusText: 'Server Error' });
+      expect(service.quotas().get('cf-1')).toBeUndefined();
+      expect(service.inFlight().has('cf-1:quotas')).toBe(false);
+    });
+  });
+
+  describe('measureUserKinds', () => {
+    const pageUrl = (page: number) => `/pp/v1/cf/users/cf-1?per_page=500&page=${page}`;
+
+    it('states its cost and that it reads the CF API only', () => {
+      expect(service.userKindsCost()).toBe('1 request per 500 users, from the CF API (UAA is not read)');
+    });
+
+    it('classifies the drained users and keeps only the counts', () => {
+      service.measureUserKinds('cf-1');
+      expect(service.inFlight().has('cf-1:userKinds')).toBe(true);
+      httpMock.expectOne(pageUrl(1)).flush({
+        resources: [
+          { guid: 'u1', username: 'alice', origin: 'uaa', cnsiGuid: 'cf-1', orgRoles: [], spaceRoles: [] },
+          { guid: 'ci', username: '', origin: '', presentationName: 'ci', cnsiGuid: 'cf-1', orgRoles: [], spaceRoles: [] },
+        ],
+        pagination: { totalResults: 2, totalPages: 1 },
+      });
+      httpMock.verify();
+
+      const measured = service.userKinds().get('cf-1');
+      expect(measured?.kinds).toEqual({ individual: 1, client_credentials: 1, system: 0, unknown: 0 });
+      expect(measured?.total).toBe(2);
+      expect(service.inFlight().has('cf-1:userKinds')).toBe(false);
+    });
+
+    it('records nothing when the drain fails', () => {
+      service.measureUserKinds('cf-1');
+      httpMock.expectOne(pageUrl(1)).flush('nope', { status: 500, statusText: 'Server Error' });
+      expect(service.userKinds().get('cf-1')).toBeUndefined();
+      expect(service.inFlight().has('cf-1:userKinds')).toBe(false);
+    });
+  });
+
   describe('measureRoles', () => {
     const pageUrl = (page: number) => `/pp/v1/cf/users/cf-1?per_page=500&page=${page}`;
 
