@@ -19,6 +19,7 @@ import {
 } from '@stratosui/core';
 import writeXlsxFile from 'write-excel-file/browser';
 
+import { StServiceInstance } from '../../services/endpoint-data/stratos-types';
 import { EndpointDataRegistry } from '../../services/endpoint-data/endpoint-data.registry';
 import { EndpointDataService } from '../../services/endpoint-data/endpoint-data.service';
 import { DetailDiffCardComponent } from './detail-diff-card.component';
@@ -29,19 +30,23 @@ import { ShapeCompareCardComponent } from './shape-compare-card.component';
 import { ShapeDistCardComponent } from './shape-dist-card.component';
 import { ShapeDeadWeightListComponent } from './shape-dead-weight-list.component';
 import { ShapeLeaderboardComponent } from './shape-leaderboard.component';
-import { AgnosticExport, BindingRatios, buildBindingRatios, exportMarkdown } from './shape-export';
+import { AgnosticExport, BindingRatios, buildBindingRatios, buildRouteComposition, exportMarkdown } from './shape-export';
 import { buildShapeWorkbook } from './shape-export-xlsx';
 import {
   MeasuredBindings,
   MeasuredEcosystem,
   MeasuredEnvironment,
   MeasuredRoles,
+  MeasuredRoutes,
   MeasuredTotals,
   ShapeMeasureService,
   TOTALS_PROBES,
 } from './shape-measure.service';
+import { RouteBoards, routeBoards } from './shape-routes';
+import { buildServiceDistributions, ServiceBoards, serviceBoards, ServiceDistributions } from './shape-services';
 import { DeadWeight, deadWeight } from './shape-dead-weight';
 import { DEFAULT_SHOW_TOP, Leaderboards, rankBoards, RankedRow, SHOW_TOP_OPTIONS } from './shape-rank';
+import { Distribution } from './shape-stats';
 import { DrainStamp, sectionExportPayload, ShapeSection } from './shape-section';
 import { ShapeShareBarComponent, SharePart } from './shape-share-bar.component';
 
@@ -231,6 +236,32 @@ export class FoundationShapePageComponent implements OnDestroy {
       serviceInstancesTruncated(svc.serviceInstances().length, section.totals.serviceInstances);
   }
 
+  /** The service instances when their load ran and covers every counted instance; else undefined. */
+  completeServiceInstances(section: ShapeSection): StServiceInstance[] | undefined {
+    const svc = this.acquired().get(section.guid);
+    if (!svc || svc.servicesDetailsLastFetched() === null || this.serviceInstancesIncomplete(section)) {
+      return undefined;
+    }
+    return svc.serviceInstances();
+  }
+
+  readonly serviceInstancesFn = (section: ShapeSection): StServiceInstance[] | undefined =>
+    this.completeServiceInstances(section);
+
+  /** Instances per consumed offering and plan: the anonymous distributions, shown when the export would carry them. */
+  serviceViews(section: ShapeSection): ServiceDistributions | null {
+    const instances = this.completeServiceInstances(section);
+    return instances ? buildServiceDistributions(instances) : null;
+  }
+
+  /** Named offering and plan lists, CF admin only; shown on a partial instance load with the leaderboards' incomplete note. */
+  serviceBoardsFor(section: ShapeSection): ServiceBoards | null {
+    const svc = this.acquired().get(section.guid);
+    return svc && section.admin && svc.servicesDetailsLastFetched() !== null
+      ? serviceBoards(section.guid, svc.serviceInstances())
+      : null;
+  }
+
   deadWeightFor(section: ShapeSection): DeadWeight | null {
     return this.dead().get(section.guid) ?? null;
   }
@@ -304,6 +335,19 @@ export class FoundationShapePageComponent implements OnDestroy {
     return parts.length ? parts : null;
   }
 
+  /** Apps with none, one or several routes; all three parts shown so a missing bucket reads as zero. */
+  appRouteParts(section: ShapeSection): SharePart[] | null {
+    const tally = section.shape.composition.apps_by_route_count;
+    if (!('0' in tally)) {
+      return null;
+    }
+    return [
+      { label: 'no routes', value: tally['0'] },
+      { label: 'one route', value: tally['1'] },
+      { label: 'two or more', value: tally['2+'] },
+    ];
+  }
+
   stackChips(section: ShapeSection): { label: string; count: number }[] {
     return Object.entries(section.shape.composition.stacks_pinned_by_apps)
       .sort((a, b) => b[1] - a[1])
@@ -335,6 +379,8 @@ export class FoundationShapePageComponent implements OnDestroy {
     return sectionExportPayload(section, this.measuredTotals(section), this.measuredEcosystem(section), {
       bindings: this.measuredBindings(section),
       environment: this.measuredEnvironment(section),
+      routes: this.measuredRoutes(section),
+      serviceInstances: this.completeServiceInstances(section),
     });
   }
 
@@ -380,6 +426,7 @@ export class FoundationShapePageComponent implements OnDestroy {
       measuredTotals: this.measuredTotals(section),
       measuredBindings: this.measuredBindings(section),
       measuredEnvironment: this.measuredEnvironment(section),
+      measuredRoutes: this.measuredRoutes(section),
       rolesFetchedAt: roles?.fetchedAt,
     });
   }
@@ -487,6 +534,34 @@ export class FoundationShapePageComponent implements OnDestroy {
     return this.measure.environment().get(section.guid);
   }
 
+  measuredRoutes(section: ShapeSection): MeasuredRoutes | undefined {
+    return this.measure.routes().get(section.guid);
+  }
+
+  /** The anonymous route views: routes per domain, and the two tallies as share-bar parts. */
+  routeViews(measured: MeasuredRoutes): { perDomain: Distribution | null; scope: SharePart[]; destinations: SharePart[] } {
+    const { distributions, composition } = buildRouteComposition(measured);
+    const tally = composition.routes_by_destination_count;
+    return {
+      perDomain: distributions.routes_per_domain,
+      scope: [
+        { label: 'shared', value: composition.domains_by_scope['shared'] },
+        { label: 'private', value: composition.domains_by_scope['private'] },
+      ],
+      destinations: [
+        { label: 'no destination', value: tally['0'] },
+        { label: 'one destination', value: tally['1'] },
+        { label: 'two or more', value: tally['2+'] },
+      ],
+    };
+  }
+
+  /** Named route lists follow the leaderboards' rule: CF admin on that endpoint only. */
+  routeBoardsFor(section: ShapeSection): RouteBoards | null {
+    const measured = this.measuredRoutes(section);
+    return measured && section.admin ? routeBoards(section.guid, measured) : null;
+  }
+
   /** The two binding ratios as the export would carry them (padded with the unbound). */
   bindingRatios(section: ShapeSection, measured: MeasuredBindings): BindingRatios {
     return buildBindingRatios(
@@ -496,7 +571,7 @@ export class FoundationShapePageComponent implements OnDestroy {
     );
   }
 
-  measuring(section: ShapeSection, block: 'totals' | 'ecosystem' | 'roles' | 'bindings' | 'environment'): boolean {
+  measuring(section: ShapeSection, block: 'totals' | 'ecosystem' | 'roles' | 'bindings' | 'environment' | 'routes'): boolean {
     return this.measure.inFlight().has(`${section.guid}:${block}`);
   }
 

@@ -137,6 +137,9 @@
             @if (appStateParts(section); as st) {
               <app-shape-share-bar label="App state" [parts]="st" />
             }
+            @if (appRouteParts(section); as rp) {
+              <app-shape-share-bar label="Apps by route count" [parts]="rp" />
+            }
           </div>
 
           <!-- Topology histograms -->
@@ -168,6 +171,18 @@
             }
           </div>
 
+          <!-- Service composition: counts only, from the loaded service instances -->
+          @if (serviceViews(section); as sv) {
+            <div class="grid gap-4 lg:grid-cols-2" data-test="shape-service-composition">
+              @if (sv.service_instances_per_offering; as d) {
+                <app-shape-dist-card label="Instances per offering" [d]="d" />
+              }
+              @if (sv.service_instances_per_plan; as d) {
+                <app-shape-dist-card label="Instances per plan" [d]="d" />
+              }
+            </div>
+          }
+
           <!-- Named leaderboards: CF admin only, like the named export -->
           @if (boardsFor(section); as boards) {
             <div class="grid gap-4 lg:grid-cols-2" data-test="shape-leaderboards">
@@ -177,6 +192,16 @@
               <app-shape-leaderboard label="Spaces by apps" unit="Apps" [rows]="boards.spacesByApps" [depth]="showTop()" />
               <app-shape-leaderboard label="Apps by memory x instances (MB)" unit="Memory MB" [rows]="boards.appsByMemory" [depth]="showTop()" />
             </div>
+          }
+
+          @if (serviceBoardsFor(section); as sb) {
+            <div class="grid gap-4 lg:grid-cols-2" data-test="shape-service-boards">
+              <app-shape-leaderboard label="Offerings by instances" unit="Instances" [rows]="sb.offerings" [depth]="showTop()" />
+              <app-shape-leaderboard label="Plans by instances" unit="Instances" [rows]="sb.plans" [depth]="showTop()" />
+            </div>
+            @if (serviceInstancesIncomplete(section)) {
+              <div class="text-xs text-content-muted">Service instances are incomplete (page-capped), so these counts are a lower bound.</div>
+            }
           }
 
           <!-- Dead weight: named, so CF admin only. Unused buildpacks and
@@ -288,6 +313,42 @@
                 }
               }
             </div>
+          }
+
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span class="text-sm">Routes &amp; domains</span>
+            <span class="text-xs text-content-muted">routes per domain, shared and private domains, routes with several destinations</span>
+            <span class="text-xs text-content-muted">({{ measure.routesCost() }})</span>
+            <button data-test="measure-routes" type="button"
+              class="px-2.5 py-1 text-xs font-medium rounded border border-content-border hover:bg-content-secondary transition-colors disabled:opacity-50"
+              [disabled]="measuring(section, 'routes')"
+              (click)="measure.measureRoutes(section.guid)">
+              @if (measuring(section, 'routes')) { Measuring&hellip; }
+              @else if (measuredRoutes(section)) { Re-measure }
+              @else { Measure }
+            </button>
+            @if (measuredRoutes(section); as mr) {
+              <span class="text-xs text-content-muted">measured {{ ageOf(mr.fetchedAt) }}</span>
+            }
+          </div>
+          @if (measuredRoutes(section); as mr) {
+            @if (routeViews(mr); as views) {
+              <div class="grid gap-4 lg:grid-cols-2" data-test="measured-routes">
+                @if (views.perDomain; as d) {
+                  <app-shape-dist-card label="Routes per domain" [d]="d" />
+                }
+                <div class="flex flex-col gap-4">
+                  <app-shape-share-bar label="Domains by scope" [parts]="views.scope" />
+                  <app-shape-share-bar label="Routes by destinations" [parts]="views.destinations" />
+                </div>
+              </div>
+            }
+            @if (routeBoardsFor(section); as rb) {
+              <div class="grid gap-4 lg:grid-cols-2" data-test="measured-route-boards">
+                <app-shape-leaderboard label="Domains by routes" unit="Routes" [rows]="rb.domainsByRoutes" [depth]="showTop()" />
+                <app-shape-leaderboard label="Routes with several destinations" unit="Destinations" [rows]="rb.routesByDestinations" [depth]="showTop()" />
+              </div>
+            }
           }
 
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -422,7 +483,7 @@
 
   <!-- Promotion verification: diff N shape snapshots (live or imported files) -->
   <app-info-card title="Compare shapes" id="shape-compare-anchor">
-    <app-shape-compare-card #compare [sections]="sections()" />
+    <app-shape-compare-card #compare [sections]="sections()" [serviceInstances]="serviceInstancesFn" />
     <hr class="my-3 border-content-border">
     <app-detail-diff-card [sections]="sections()" [detailPayload]="detailPayloadFn" />
   </app-info-card>

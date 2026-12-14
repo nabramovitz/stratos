@@ -70,6 +70,9 @@ const topShareSheet = (exported: AgnosticExport): ShapeSheet => ({
 const compositionSheet = (exported: AgnosticExport): ShapeSheet => {
   const dimensions: [string, Record<string, number> | undefined][] = [
     ['app_state', exported.composition.app_state],
+    ['apps_by_route_count', exported.composition.apps_by_route_count],
+    ['domains_by_scope', exported.composition.domains_by_scope],
+    ['routes_by_destination_count', exported.composition.routes_by_destination_count],
     ['stacks_pinned_by_apps', exported.composition.stacks_pinned_by_apps],
   ];
   return {

@@ -47,6 +47,49 @@ describe('buildDetailExport', () => {
     expect(exported.drains['roles']).toBe('2026-08-10T10:00:00.000Z');
   });
 
+  it('carries the route composition with the domains and multi-destination routes named', () => {
+    const exported = buildDetailExport(baseInput({
+      measuredRoutes: {
+        domains: [{ guid: 'd1', name: 'apps.example.com', scope: 'shared', routes: 3 }],
+        multiDestination: [{ guid: 'r4', url: 'r4.example.com', destinations: 3 }],
+        byDestinations: { '0': 0, '1': 2, '2+': 1 },
+        routeCount: 3,
+        fetchedAt: fetched,
+      },
+    }));
+    expect(exported.distributions?.routes_per_domain).toMatchObject({ n: 1, sum: 3 });
+    expect(exported.composition).toEqual({
+      domains_by_scope: { shared: 1, private: 0 },
+      routes_by_destination_count: { '0': 0, '1': 2, '2+': 1 },
+    });
+    expect(exported.domains).toEqual([{ guid: 'd1', name: 'apps.example.com', scope: 'shared', routes: 3 }]);
+    expect(exported.multi_destination_routes).toEqual([{ guid: 'r4', url: 'r4.example.com', destinations: 3 }]);
+  });
+
+  it('omits the route keys until the routes measurement ran', () => {
+    const exported = buildDetailExport(baseInput());
+    expect(exported).not.toHaveProperty('composition');
+    expect(exported).not.toHaveProperty('domains');
+    expect(exported).not.toHaveProperty('multi_destination_routes');
+  });
+
+  it('carries instances per offering and plan once the service instances are complete', () => {
+    const plan = { guid: 'p1', name: 'small', serviceOffering: { guid: 'o1', name: 'mysql' } };
+    const instances = [1, 2, 3].map(n => serviceInstance(`si${n}`, 's1', { servicePlan: plan }));
+    const exported = buildDetailExport(
+      baseInput({ entities: { orgs: [org('o1')], spaces: [space('s1', 'o1')], serviceInstances: instances } })
+    );
+    expect(exported.distributions?.service_instances_per_offering).toMatchObject({ n: 1, sum: 3 });
+    expect(exported.distributions?.service_instances_per_plan).toMatchObject({ n: 1, sum: 3 });
+  });
+
+  it('leaves them out while the instance list is a page-capped prefix', () => {
+    const exported = buildDetailExport(
+      baseInput({ entities: { orgs: [org('o1')], spaces: [space('s1', 'o1')], serviceInstances: [serviceInstance('si1', 's1')] } })
+    );
+    expect(exported.distributions?.service_instances_per_plan).toBeUndefined();
+  });
+
   it('names service instances as truncated when fewer arrived than the count', () => {
     const exported = buildDetailExport(
       baseInput({

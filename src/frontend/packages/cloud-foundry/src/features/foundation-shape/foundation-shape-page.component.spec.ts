@@ -12,6 +12,7 @@ import {
   MeasuredEcosystem,
   MeasuredEnvironment,
   MeasuredRoles,
+  MeasuredRoutes,
   MeasuredTotals,
   ShapeMeasureService,
 } from './shape-measure.service';
@@ -80,12 +81,15 @@ describe('FoundationShapePageComponent', () => {
     roles: ReturnType<typeof signal<ReadonlyMap<string, MeasuredRoles>>>;
     bindings: ReturnType<typeof signal<ReadonlyMap<string, MeasuredBindings>>>;
     environment: ReturnType<typeof signal<ReadonlyMap<string, MeasuredEnvironment>>>;
+    routes: ReturnType<typeof signal<ReadonlyMap<string, MeasuredRoutes>>>;
     inFlight: ReturnType<typeof signal<ReadonlySet<string>>>;
     totalsCost: () => string;
     ecosystemCost: () => string;
     rolesCost: () => string;
     bindingsCost: () => string;
     environmentCost: () => string;
+    routesCost: () => string;
+    measureRoutes: ReturnType<typeof vi.fn>;
     measureBindings: ReturnType<typeof vi.fn>;
     measureEnvironment: ReturnType<typeof vi.fn>;
     measureTotals: ReturnType<typeof vi.fn>;
@@ -121,12 +125,15 @@ describe('FoundationShapePageComponent', () => {
       roles: signal<ReadonlyMap<string, MeasuredRoles>>(new Map()),
       bindings: signal<ReadonlyMap<string, MeasuredBindings>>(new Map()),
       environment: signal<ReadonlyMap<string, MeasuredEnvironment>>(new Map()),
+      routes: signal<ReadonlyMap<string, MeasuredRoutes>>(new Map()),
       inFlight: signal<ReadonlySet<string>>(new Set()),
       totalsCost: () => '8 requests',
       ecosystemCost: () => '2 requests',
       rolesCost: () => '1 request',
       bindingsCost: () => '1 request per 500 app bindings',
       environmentCost: () => 'up to 6 requests (5 timed)',
+      routesCost: () => '1 request for routes, plus 1 per 500 domains',
+      measureRoutes: vi.fn(),
       measureBindings: vi.fn(),
       measureEnvironment: vi.fn(),
       measureTotals: vi.fn(),
@@ -218,6 +225,15 @@ describe('FoundationShapePageComponent', () => {
     expect(parts).toEqual([{ label: 'STARTED', value: 1 }]);
   });
 
+  it('shows apps by route count as a share bar', () => {
+    expect(component.appRouteParts(component.sections()[0])).toEqual([
+      { label: 'no routes', value: 1 },
+      { label: 'one route', value: 0 },
+      { label: 'two or more', value: 0 },
+    ]);
+    expect((fixture.nativeElement as HTMLElement).textContent).toContain('Apps by route count');
+  });
+
   it('flags never-loaded drains as null spaces total, distinct from empty', async () => {
     const svc = dataService('cf-1');
     svc.spaces.set([]);
@@ -269,6 +285,56 @@ describe('FoundationShapePageComponent', () => {
       await fixture.whenStable();
       expect(measure.measureBindings).toHaveBeenCalledWith('cf-1');
       expect(measure.measureEnvironment).toHaveBeenCalledWith('cf-1');
+    });
+
+    it('states the routes cost and starts the measurement for the section endpoint', async () => {
+      expect((fixture.nativeElement as HTMLElement).textContent).toContain('1 request for routes, plus 1 per 500 domains');
+      findButton(fixture.nativeElement as HTMLElement, '[data-test="measure-routes"]').click();
+      await fixture.whenStable();
+      expect(measure.measureRoutes).toHaveBeenCalledWith('cf-1');
+    });
+
+    describe('with routes measured', () => {
+      const measured: MeasuredRoutes = {
+        domains: [
+          { guid: 'd1', name: 'apps.example.com', scope: 'shared', routes: 3 },
+          { guid: 'd2', name: 'corp.example.com', scope: 'private', routes: 1 },
+        ],
+        multiDestination: [{ guid: 'r4', url: 'r4.example.com', destinations: 3 }],
+        byDestinations: { '0': 1, '1': 2, '2+': 1 },
+        routeCount: 4,
+        fetchedAt: new Date(),
+      };
+      const text = () => (fixture.nativeElement as HTMLElement).textContent ?? '';
+
+      beforeEach(async () => {
+        measure.routes.set(new Map([['cf-1', measured]]));
+        await fixture.whenStable();
+      });
+
+      it('shows the anonymous views to everyone, without a domain name', () => {
+        expect(text()).toContain('Routes per domain');
+        expect(text()).toContain('Domains by scope');
+        expect(text()).toContain('Routes by destinations');
+        expect(text()).not.toContain('apps.example.com');
+        expect(text()).not.toContain('r4.example.com');
+      });
+
+      it('names the domains and multi-destination routes to a CF admin', async () => {
+        endpoints.set([adminCfEndpoint]);
+        await fixture.whenStable();
+        const boards = (fixture.nativeElement as HTMLElement).querySelector('[data-test="measured-route-boards"]');
+        expect(boards?.textContent).toContain('apps.example.com');
+        expect(boards?.textContent).toContain('r4.example.com');
+      });
+
+      it('puts the measurement in the anonymous and named exports', async () => {
+        endpoints.set([adminCfEndpoint]);
+        await fixture.whenStable();
+        const section = component.sections()[0];
+        expect(component.exportPayload(section).composition.domains_by_scope).toEqual({ shared: 1, private: 1 });
+        expect(component.detailPayload(section)?.domains).toHaveLength(2);
+      });
     });
 
     it('shows the measured API version and latency, stating the sample count', async () => {
@@ -507,6 +573,47 @@ describe('FoundationShapePageComponent', () => {
       expect(payload?.drains['services']).toBe('2026-08-01T10:00:00.000Z');
       // 1 instance loaded against a session count of 3 — a prefix, and it says so.
       expect(payload?.truncated).toEqual(['service_instances']);
+    });
+  });
+
+  describe('service composition', () => {
+    const root = () => fixture.nativeElement as HTMLElement;
+    const plan = { guid: 'p1', name: 'small', serviceOffering: { guid: 'o1', name: 'mysql' } };
+
+    beforeEach(async () => {
+      const svc = dataService('cf-1');
+      svc.serviceInstances.set([
+        serviceInstance('si1', 's1', { servicePlan: plan }),
+        serviceInstance('si2', 's1', { servicePlan: plan }),
+        serviceInstance('si3', 's1', { servicePlan: plan }),
+      ]);
+      svc.servicesDetailsLastFetched.set(new Date('2026-08-01T10:00:00Z'));
+      await fixture.whenStable();
+    });
+
+    it('shows instances per offering and plan to everyone, without names', () => {
+      const text = root().textContent ?? '';
+      expect(text).toContain('Instances per offering');
+      expect(text).toContain('Instances per plan');
+      expect(root().querySelector('[data-test="shape-service-boards"]')).toBeNull();
+    });
+
+    it('names the consumed offerings and plans to a CF admin', async () => {
+      endpoints.set([adminCfEndpoint]);
+      await fixture.whenStable();
+      const boards = root().querySelector('[data-test="shape-service-boards"]');
+      expect(boards?.textContent).toContain('mysql');
+      expect(boards?.textContent).toContain('mysql / small');
+    });
+
+    it('exports the distributions only while the instance list is complete', async () => {
+      expect(component.exportPayload(component.sections()[0]).distributions.service_instances_per_plan)
+        .toMatchObject({ n: 1, sum: 3 });
+      dataService('cf-1').serviceInstancesCount.set(10);
+      await fixture.whenStable();
+      expect(component.exportPayload(component.sections()[0]).distributions)
+        .not.toHaveProperty('service_instances_per_plan');
+      expect(root().textContent).not.toContain('Instances per offering');
     });
   });
 

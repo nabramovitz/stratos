@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { computeSessionShape } from './session-shape';
 import { buildAgnosticExport, COVERAGE_NOTE, exportMarkdown } from './shape-export';
-import { app, org, space } from './testing/entity-builders';
+import { app, org, serviceInstance, space } from './testing/entity-builders';
 
 const ORGS = [org('o1'), org('o2')];
 const SPACES = [space('s1', 'o1')];
@@ -58,6 +58,7 @@ describe('buildAgnosticExport', () => {
     expect(exported.distributions.spaces_per_org).toMatchObject({ n: 2, sum: 1, zeros: 1 });
     expect(exported.distributions.top_share.apps_in_largest_space).toEqual({ largest_holds: 1, fraction: 1 });
     expect(exported.composition.stacks_pinned_by_apps).toEqual({ cflinuxfs4: 1 });
+    expect(exported.composition.apps_by_route_count).toEqual({ '0': 1, '1': 0, '2+': 0 });
     expect(exported.composition.web_process_memory_mb).toMatchObject({ n: 1, sum: 256 });
   });
 
@@ -79,6 +80,7 @@ describe('buildAgnosticExport', () => {
     expect(exported.distributions).not.toHaveProperty('apps_per_org');
     expect(exported.distributions).not.toHaveProperty('routes_per_app');
     expect(exported.composition).not.toHaveProperty('app_state');
+    expect(exported.composition).not.toHaveProperty('apps_by_route_count');
     expect(exported.composition).not.toHaveProperty('web_process_memory_mb');
   });
 
@@ -118,6 +120,60 @@ describe('buildAgnosticExport', () => {
     const exported = buildAgnosticExport(input);
     expect(exported.composition.stacks_defined).toEqual(['cflinuxfs4', 'cflinuxfs3']);
     expect(exported.composition.buildpacks_defined).toEqual(['ruby_buildpack', 'ruby_buildpack']);
+  });
+});
+
+
+const MEASURED_ROUTES = {
+  domains: [
+    { guid: 'd1', name: 'apps.example.com', scope: 'shared' as const, routes: 3 },
+    { guid: 'd2', name: 'corp.example.com', scope: 'private' as const, routes: 1 },
+    { guid: 'd3', name: 'idle.example.com', scope: 'shared' as const, routes: 0 },
+  ],
+  multiDestination: [{ guid: 'r4', url: 'r4.example.com', destinations: 3 }],
+  byDestinations: { '0': 1, '1': 2, '2+': 1 },
+  routeCount: 4,
+  fetchedAt: new Date('2026-08-01T11:00:00Z'),
+};
+
+describe('route composition', () => {
+  it('carries routes per domain, domain scope and destination tallies, without any domain name', () => {
+    const exported = buildAgnosticExport({ ...baseInput(), measuredRoutes: MEASURED_ROUTES });
+    expect(exported.distributions.routes_per_domain).toMatchObject({ n: 3, sum: 4, zeros: 1, max: 3 });
+    expect(exported.composition.domains_by_scope).toEqual({ shared: 2, private: 1 });
+    expect(exported.composition.routes_by_destination_count).toEqual({ '0': 1, '1': 2, '2+': 1 });
+    expect(JSON.stringify(exported)).not.toContain('example.com');
+  });
+
+  it('is absent until the routes measurement ran', () => {
+    const exported = buildAgnosticExport(baseInput());
+    expect(exported.distributions).not.toHaveProperty('routes_per_domain');
+    expect(exported.composition).not.toHaveProperty('domains_by_scope');
+    expect(exported.composition).not.toHaveProperty('routes_by_destination_count');
+  });
+});
+
+describe('service composition', () => {
+  const plan = (offering: string, name: string) => ({
+    guid: `${offering}-${name}`, name, serviceOffering: { guid: offering, name: offering },
+  });
+  const instances = [
+    serviceInstance('i1', 's1', { servicePlan: plan('mysql', 'small') }),
+    serviceInstance('i2', 's1', { servicePlan: plan('mysql', 'small') }),
+    serviceInstance('i3', 's1', { servicePlan: plan('redis', 'small') }),
+  ];
+
+  it('exports instances per consumed offering and plan, with no offering or plan name', () => {
+    const exported = buildAgnosticExport({ ...baseInput(), serviceInstances: instances });
+    expect(exported.distributions.service_instances_per_offering).toMatchObject({ n: 2, sum: 3, max: 2 });
+    expect(exported.distributions.service_instances_per_plan).toMatchObject({ n: 2, sum: 3, max: 2 });
+    expect(JSON.stringify(exported)).not.toContain('mysql');
+  });
+
+  it('is absent when the service instances were not loaded', () => {
+    const exported = buildAgnosticExport(baseInput());
+    expect(exported.distributions).not.toHaveProperty('service_instances_per_offering');
+    expect(exported.distributions).not.toHaveProperty('service_instances_per_plan');
   });
 });
 

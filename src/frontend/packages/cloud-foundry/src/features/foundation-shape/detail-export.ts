@@ -12,17 +12,22 @@
  *    prefix, not the set. Naming them is the difference between an incomplete
  *    file and a misleading one.
  */
+import { buildServiceDistributions, ServiceDistributions } from './shape-services';
+import { Distribution } from './shape-stats';
 import { buildDetailTree, DetailOrphans, DetailOrg, DetailTreeInput } from './detail-shape';
 import {
   BindingRatios,
   buildBindingRatios,
   buildEnvironment,
+  buildRouteComposition,
   buildTotals,
   ExportEnvironment,
+  RouteComposition,
   ShapeDrains,
   SessionTotals,
 } from './shape-export';
-import { MeasuredBindings, MeasuredEnvironment, MeasuredTotals } from './shape-measure.service';
+import { DomainRoutes, MultiDestinationRoute } from './shape-routes';
+import { MeasuredBindings, MeasuredEnvironment, MeasuredRoutes, MeasuredTotals } from './shape-measure.service';
 
 export const DETAIL_COVERAGE_NOTE =
   "This export names the resources visible to the collecting user on this endpoint; it makes no completeness claim.";
@@ -41,6 +46,7 @@ export interface DetailExportInput {
   measuredTotals?: MeasuredTotals;
   measuredBindings?: MeasuredBindings;
   measuredEnvironment?: MeasuredEnvironment;
+  measuredRoutes?: MeasuredRoutes;
   /** When the roles measure ran — its absence is why `roles` keys are missing. */
   rolesFetchedAt?: Date;
 }
@@ -58,7 +64,13 @@ export interface DetailExport {
   totals: Record<string, number>;
   environment?: ExportEnvironment;
   /** The binding ratios, when the bindings measurement ran. */
-  distributions?: BindingRatios;
+  distributions?: BindingRatios & Partial<ServiceDistributions> & { routes_per_domain?: Distribution | null };
+  /** Present when the routes measurement ran: the tallies the anonymous export carries. */
+  composition?: RouteComposition['composition'];
+  /** Named: every domain with its route count and scope. */
+  domains?: DomainRoutes[];
+  /** Named: routes with more than one destination. */
+  multi_destination_routes?: MultiDestinationRoute[];
   organizations: DetailOrg[];
   orphans: DetailOrphans;
 }
@@ -96,6 +108,13 @@ export const buildDetailExport = (input: DetailExportInput): DetailExport => {
   const { organizations, orphans } = buildDetailTree(input.entities);
   const environment = buildEnvironment(input.measuredEnvironment);
   const ratios = buildBindingRatios(input.sessionTotals, input.drains, input.measuredBindings);
+  const routes = input.measuredRoutes && buildRouteComposition(input.measuredRoutes);
+  // A page-capped prefix of instances would understate the heavy offerings.
+  const services =
+    input.entities.serviceInstances && !truncated.includes('service_instances')
+      ? buildServiceDistributions(input.entities.serviceInstances)
+      : undefined;
+  const distributions = { ...ratios, ...routes?.distributions, ...services };
 
   return {
     schema_version: 1,
@@ -107,7 +126,12 @@ export const buildDetailExport = (input: DetailExportInput): DetailExport => {
     ...(truncated.length && { truncated }),
     totals: buildTotals(input.sessionTotals, input.drains, input.measuredTotals),
     ...(environment && { environment }),
-    ...(Object.keys(ratios).length && { distributions: ratios }),
+    ...(Object.keys(distributions).length && { distributions }),
+    ...(routes && { composition: routes.composition }),
+    ...(input.measuredRoutes && {
+      domains: input.measuredRoutes.domains,
+      multi_destination_routes: input.measuredRoutes.multiDestination,
+    }),
     organizations,
     orphans,
   };
