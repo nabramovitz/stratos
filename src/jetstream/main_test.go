@@ -412,3 +412,46 @@ func TestLoadPortalConfigNamesABadSetting(t *testing.T) {
 		t.Fatalf("expected an error naming ASYNC_JOB_TRACKING_LIMIT_IN_MINS, got %v", err)
 	}
 }
+
+// API_HOST_OVERRIDES defaults to the autoscaler host label and can be
+// replaced by the operator.
+func TestLoadPortalConfigAPIHostOverrides(t *testing.T) {
+	var pc api.PortalConfig
+	result, err := loadPortalConfig(pc, env.NewVarSet(env.WithMapLookup(map[string]string{})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.APIHostOverrides) != 1 || result.APIHostOverrides[0] != "autoscaler" {
+		t.Errorf("default: got %v, want [autoscaler]", result.APIHostOverrides)
+	}
+	result, err = loadPortalConfig(pc, env.NewVarSet(env.WithMapLookup(map[string]string{
+		"API_HOST_OVERRIDES": "autoscaler,other",
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.APIHostOverrides) != 2 || result.APIHostOverrides[1] != "other" {
+		t.Errorf("set: got %v, want [autoscaler other]", result.APIHostOverrides)
+	}
+}
+
+// GIT_CLONE_ALLOWED_SCHEMES defaults to http and https and can be replaced.
+func TestLoadPortalConfigGitCloneSchemes(t *testing.T) {
+	var pc api.PortalConfig
+	result, err := loadPortalConfig(pc, env.NewVarSet(env.WithMapLookup(map[string]string{})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(result.GitCloneSchemes, ",") != "http,https" {
+		t.Errorf("default: got %v", result.GitCloneSchemes)
+	}
+	result, err = loadPortalConfig(pc, env.NewVarSet(env.WithMapLookup(map[string]string{
+		"GIT_CLONE_ALLOWED_SCHEMES": "https,ssh",
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(result.GitCloneSchemes, ",") != "https,ssh" {
+		t.Errorf("set: got %v", result.GitCloneSchemes)
+	}
+}

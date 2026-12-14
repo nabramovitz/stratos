@@ -926,23 +926,37 @@ func TestUpdateEndpointBindsPathID(t *testing.T) {
 	}
 }
 
-// A body id, when present, still wins over the path id — clients send it to
-// correlate parallel operations and that contract is preserved.
-func TestUpdateEndpointBodyIDOverridesPath(t *testing.T) {
+// A body id may repeat the path id, but must not replace it: the permission
+// check for the route ran against the path id.
+func TestUpdateEndpointRefusesBodyIDThatDiffersFromPath(t *testing.T) {
 	t.Parallel()
 
 	req := setupMockReq("POST", "", map[string]string{"id": "body-id", "name": "renamed"})
-	_, _, ctx, _, db, _ := setupHTTPTest(req)
+	_, _, ctx, pp, db, _ := setupHTTPTest(req)
 	defer db.Close()
 
 	ctx.SetPathValues(echo.PathValues{{Name: "id", Value: "path-id"}})
 
-	params := new(api.UpdateEndpointParams)
-	if err := ctx.Bind(params); err != nil {
-		t.Fatalf("bind failed: %v", err)
+	err := pp.updateEndpoint(ctx)
+
+	var shadow api.ErrHTTPShadow
+	if !errors.As(err, &shadow) || shadow.HTTPError.Code != http.StatusBadRequest {
+		t.Fatalf("expected a 400 for a differing body id, got %v", err)
 	}
-	if params.ID != "body-id" {
-		t.Errorf("expected body id to override path id, got %q", params.ID)
+}
+
+func TestUpdateEndpointAcceptsBodyIDThatRepeatsPath(t *testing.T) {
+	t.Parallel()
+
+	req := setupMockReq("POST", "", map[string]string{"id": mockCNSIGUID, "name": "renamed"})
+	_, _, ctx, pp, db, _ := setupHTTPTest(req)
+	defer db.Close()
+
+	ctx.SetPathValues(echo.PathValues{{Name: "id", Value: mockCNSIGUID}})
+
+	err := pp.updateEndpoint(ctx)
+	if err == nil || !strings.Contains(err.Error(), mockCNSIGUID) {
+		t.Errorf("expected the lookup to run for the path id, got %v", err)
 	}
 }
 
@@ -960,10 +974,29 @@ func TestEndpointClientFallsBackToTheConsoleClient(t *testing.T) {
 		{"public client", "cf", "", "cf", ""},
 		{"other client", "my-client", "my-secret", "my-client", "my-secret"},
 	} {
-		id, secret := endpointClient(tc.id, tc.secret, "stratos_client", "console-secret")
+		id, secret := endpointClient(tc.id, tc.secret, "stratos_client", "console-secret", true)
 		if id != tc.wantID || secret != tc.wantSecret {
 			t.Errorf("%s: got (%q, %q), want (%q, %q)", tc.name, id, secret, tc.wantID, tc.wantSecret)
 		}
+	}
+}
+
+// A non-admin creator never receives the console's secret.
+func TestEndpointClientKeepsTheConsoleSecretFromNonAdmins(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ id, secret, consoleSecret string }{
+		{"", "", "console-secret"},
+		{"stratos_client", "", "console-secret"},
+	} {
+		_, secret := endpointClient(tc.id, tc.secret, "stratos_client", tc.consoleSecret, false)
+		if secret != "" {
+			t.Errorf("non-admin got a secret for %q", tc.id)
+		}
+	}
+	// With no console secret there is nothing to protect.
+	if id, _ := endpointClient("", "", "stratos_client", "", false); id != "stratos_client" {
+		t.Errorf("empty console secret: got client %q", id)
 	}
 }
 
@@ -1082,6 +1115,18 @@ func TestPluginRegisterRouterRefusesUnknownTypesClearly(t *testing.T) {
 		// address" lead-in) when it sees the reason.
 		if !strings.Contains(shadow.HTTPError.Message, `"reason":"unknown_endpoint_type"`) {
 			t.Errorf("type %q: body %s lacks the unknown_endpoint_type reason", tc.endpointType, shadow.HTTPError.Message)
+		}
+	}
+}
+
+func TestRefreshableAuthType(t *testing.T) {
+	for authType, want := range map[string]bool{
+		"": true, api.AuthTypeOAuth2: true,
+		api.AuthTypeOIDC: false, "AWS-IAM": false, "GKE": false,
+		api.AuthTypeHttpBasic: false,
+	} {
+		if got := refreshableAuthType(authType); got != want {
+			t.Errorf("refreshableAuthType(%q) = %v, want %v", authType, got, want)
 		}
 	}
 }

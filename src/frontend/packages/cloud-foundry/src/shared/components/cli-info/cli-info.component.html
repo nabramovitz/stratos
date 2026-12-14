@@ -27,8 +27,7 @@ Authenticating...
             </app-code-block>
           </li>
           <li>Target an org and space
-            <app-code-block>cf target -o "{{context().orgName || '[organization name]'}}" -s "{{context().spaceName || '[space name]'}}"
-            </app-code-block>
+            <app-code-block>{{ targetLine() }}</app-code-block>
           </li>
         </ol>
       </div>

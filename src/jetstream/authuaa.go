@@ -17,6 +17,10 @@ import (
 	"github.com/cloudfoundry/stratos/src/jetstream/stringutils"
 )
 
+// uaaLoginRefusedMessage is what a caller is told when UAA refuses a login. It
+// is the text the login page already recognises as a wrong user or password.
+const uaaLoginRefusedMessage = "Bad credentials"
+
 // UAAAdminIdentifier - The identifier that UAA uses to convey administrative level perms
 const UAAAdminIdentifier = "stratos.admin"
 
@@ -120,6 +124,26 @@ func (a *uaaAuth) GetUser(userGUID string) (*api.ConnectedUser, error) {
 
 }
 
+// VerifyAPIKeyOwner checks that the user who owns an API key can still get a
+// valid UAA token: a token past its expiry is refreshed, and a failed refresh
+// (the user was deleted or disabled, or the refresh token ran out) fails the
+// check.
+func (a *uaaAuth) VerifyAPIKeyOwner(userGUID string) error {
+	tr, err := a.p.GetUAATokenRecord(userGUID)
+	if err != nil {
+		return err
+	}
+	info, err := a.p.GetUserTokenInfo(tr.AuthToken)
+	if err != nil {
+		return err
+	}
+	if time.Now().Before(time.Unix(info.TokenExpiry, 0)) {
+		return nil
+	}
+	_, err = a.p.RefreshUAAToken(userGUID)
+	return err
+}
+
 func (a *uaaAuth) BeforeVerifySession(c *echo.Context) {}
 
 // VerifySession verifies the session the specified UAA user and refreshes the token if necessary
@@ -198,9 +222,15 @@ func (p *portalProxy) loginToUAA(c *echo.Context) (*api.LoginRes, error) {
 		errMessage := "Access Denied"
 		if httpError, ok := err.(api.ErrHTTPRequest); ok {
 			// Try and parse the Response into UAA error structure
+			// UAA's own description can say why an account is locked or
+			// unverified. Keep it in the log; the caller gets one fixed
+			// message for a refused login.
 			authError := &api.UAAErrorResponse{}
 			if err := json.Unmarshal([]byte(httpError.Response), authError); err == nil {
-				errMessage = authError.ErrorDescription
+				slog.Info("UAA refused the login", "status", httpError.Status, "description", authError.ErrorDescription)
+			}
+			if httpError.Status == http.StatusBadRequest || httpError.Status == http.StatusUnauthorized {
+				errMessage = uaaLoginRefusedMessage
 			}
 		}
 
@@ -341,6 +371,10 @@ func (p *portalProxy) getUAATokenWithCreds(skipSSLValidation bool, caCert string
 
 // getUAATokenWithRefreshToken
 func (p *portalProxy) getUAATokenWithRefreshToken(skipSSLValidation bool, caCert string, refreshToken, client, clientSecret, authEndpoint string, scopes string) (*api.UAAResponse, error) {
+	return p.getUAATokenWithRefreshTokenFrom(skipSSLValidation, caCert, refreshToken, client, clientSecret, authEndpoint, scopes, false)
+}
+
+func (p *portalProxy) getUAATokenWithRefreshTokenFrom(skipSSLValidation bool, caCert string, refreshToken, client, clientSecret, authEndpoint string, scopes string, guarded bool) (*api.UAAResponse, error) {
 	slog.Debug("getUAATokenWithRefreshToken")
 
 	body := url.Values{}
@@ -352,7 +386,7 @@ func (p *portalProxy) getUAATokenWithRefreshToken(skipSSLValidation bool, caCert
 		body.Set("scope", scopes)
 	}
 
-	return p.getUAAToken(body, skipSSLValidation, caCert, client, clientSecret, authEndpoint)
+	return p.getUAATokenFrom(body, skipSSLValidation, caCert, client, clientSecret, authEndpoint, guarded)
 }
 
 // tokenEndpointPattern constrains a UAA/OIDC token endpoint to an absolute
@@ -365,6 +399,12 @@ var tokenEndpointPattern = regexp.MustCompile(
 
 // getUAAToken
 func (p *portalProxy) getUAAToken(body url.Values, skipSSLValidation bool, caCert string, client, clientSecret, authEndpoint string) (*api.UAAResponse, error) {
+	return p.getUAATokenFrom(body, skipSSLValidation, caCert, client, clientSecret, authEndpoint, false)
+}
+
+// getUAATokenFrom is getUAAToken with the choice of a client that refuses
+// loopback and link-local addresses, for token endpoints a user supplied.
+func (p *portalProxy) getUAATokenFrom(body url.Values, skipSSLValidation bool, caCert string, client, clientSecret, authEndpoint string, guarded bool) (*api.UAAResponse, error) {
 	slog.Debug("getUAAToken", "authEndpoint", authEndpoint)
 
 	// Checked here rather than where the endpoint is built: setupGetAvailableScopes
@@ -385,7 +425,31 @@ func (p *portalProxy) getUAAToken(body url.Values, skipSSLValidation bool, caCer
 	req.SetBasicAuth(url.QueryEscape(client), url.QueryEscape(clientSecret))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationForm)
 
-	var h = p.GetHttpClientForRequest(req, skipSSLValidation, caCert)
+	var h http.Client
+	if guarded {
+		h = p.GetGuardedHttpClient(skipSSLValidation)
+	} else {
+		h = p.GetHttpClientForRequest(req, skipSSLValidation, caCert)
+	}
+	return p.doUAATokenRequest(&h, req, authEndpoint)
+}
+
+// getUAATokenUsing is getUAAToken with the caller's HTTP client.
+func (p *portalProxy) getUAATokenUsing(h *http.Client, body url.Values, client, clientSecret, authEndpoint string) (*api.UAAResponse, error) {
+	if !tokenEndpointPattern.MatchString(authEndpoint) {
+		slog.Error("refusing to request a token from a malformed endpoint", "authEndpoint", authEndpoint)
+		return nil, fmt.Errorf("invalid UAA token endpoint: %q", authEndpoint)
+	}
+	req, err := http.NewRequest("POST", authEndpoint, strings.NewReader(body.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request for UAA: %w", err)
+	}
+	req.SetBasicAuth(url.QueryEscape(client), url.QueryEscape(clientSecret))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationForm)
+	return p.doUAATokenRequest(h, req, authEndpoint)
+}
+
+func (p *portalProxy) doUAATokenRequest(h *http.Client, req *http.Request, authEndpoint string) (*api.UAAResponse, error) {
 	res, err := h.Do(req)
 	if err != nil || res.StatusCode != http.StatusOK {
 		slog.Error("error performing the http request", "authEndpoint", authEndpoint, "response", res, "error", err)
@@ -461,7 +525,7 @@ func (p *portalProxy) RefreshUAAToken(userGUID string) (t api.TokenRecord, err e
 func (p *portalProxy) ssoLoginToUAA(c *echo.Context) error {
 	state := c.QueryParam("state")
 
-	stateErr := validateSSORedirectState(state, p.Config.SSOAllowList)
+	stateErr := validateSSORedirectState(state, p.Config.SSOAllowList, c.Request())
 	if stateErr != nil {
 		return stateErr
 	}
@@ -475,6 +539,9 @@ func (p *portalProxy) ssoLoginToUAA(c *echo.Context) error {
 	if state == "logout" {
 		return c.Redirect(http.StatusTemporaryRedirect, "/login?SSO_Message=You+have+been+logged+out")
 	}
+	if err := p.checkSSONonce(c); err != nil {
+		return err
+	}
 	_, err := p.loginToUAA(c)
 	if err != nil {
 		// Send error as query string param
@@ -483,7 +550,8 @@ func (p *portalProxy) ssoLoginToUAA(c *echo.Context) error {
 			msg = httpError.UserFacingError
 		}
 		if httpError, ok := err.(api.ErrHTTPRequest); ok {
-			msg = httpError.Response
+			slog.Info("SSO login failed", "status", httpError.Status, "response", httpError.Response)
+			msg = "Access Denied"
 		}
 		state = fmt.Sprintf("%s/login?SSO_Message=%s", state, url.QueryEscape(msg))
 	}
@@ -541,16 +609,21 @@ func (p *portalProxy) initSSOlogin(c *echo.Context) error {
 	}
 
 	state := c.QueryParam("state")
-	stateErr := validateSSORedirectState(state, p.Config.SSOAllowList)
+	stateErr := validateSSORedirectState(state, p.Config.SSOAllowList, c.Request())
 	if stateErr != nil {
 		return stateErr
 	}
 
-	redirectURL := fmt.Sprintf("%s/oauth/authorize?response_type=code&client_id=%s&redirect_uri=%s", p.Config.ConsoleConfig.AuthorizationEndpoint, p.Config.ConsoleConfig.ConsoleClient, url.QueryEscape(getSSORedirectURI(state, state, "")))
+	nonce, err := p.startSSONonce(c)
+	if err != nil {
+		return err
+	}
+
+	redirectURL := fmt.Sprintf("%s/oauth/authorize?response_type=code&client_id=%s&redirect_uri=%s&state=%s", p.Config.ConsoleConfig.AuthorizationEndpoint, p.Config.ConsoleConfig.ConsoleClient, url.QueryEscape(getSSORedirectURI(state, state, "")), url.QueryEscape(nonce))
 	return c.Redirect(http.StatusTemporaryRedirect, redirectURL)
 }
 
-func validateSSORedirectState(state string, allowListStr string) error {
+func validateSSORedirectState(state string, allowListStr string, req *http.Request) error {
 	if len(state) == 0 {
 		err := api.NewHTTPShadowError(
 			http.StatusUnauthorized,
@@ -558,7 +631,7 @@ func validateSSORedirectState(state string, allowListStr string) error {
 			"SSO Login: State parameter missing")
 		return err
 	}
-	if !safeSSORedirectState(state, allowListStr) {
+	if !safeSSORedirectState(state, allowListStr, req) {
 		err := api.NewHTTPShadowError(
 			http.StatusUnauthorized,
 			"SSO Login: Disallowed redirect state",
@@ -569,22 +642,40 @@ func validateSSORedirectState(state string, allowListStr string) error {
 	return nil
 }
 
-func safeSSORedirectState(state string, allowListStr string) bool {
+func safeSSORedirectState(state string, allowListStr string, req *http.Request) bool {
 	if len(allowListStr) == 0 {
-		return true
+		// No allow-list configured: only come back to this console.
+		return isOwnOriginState(state, req)
 	}
 
 	allowList := strings.Split(allowListStr, ",")
-	if len(allowList) == 0 {
-		return true
-	}
-
 	for _, n := range allowList {
 		if stringutils.CompareURL(state, n) {
 			return true
 		}
 	}
 	return false
+}
+
+// isOwnOriginState reports whether an SSO return state leads back to the host
+// the request was made to: the logout marker, a path on this host, or an
+// http(s) URL for this host.
+func isOwnOriginState(state string, req *http.Request) bool {
+	if state == "logout" {
+		return true
+	}
+	if strings.HasPrefix(state, "/") {
+		return !strings.HasPrefix(state, "//") && !strings.Contains(state, "\\")
+	}
+	u, err := url.Parse(state)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || req == nil {
+		return false
+	}
+	if strings.EqualFold(u.Host, req.Host) {
+		return true
+	}
+	fwd := req.Header.Get("X-Forwarded-Host")
+	return fwd != "" && strings.EqualFold(u.Host, fwd)
 }
 
 // getSSORedirectURI gets the SSO redirect uri for the given endpoint and state

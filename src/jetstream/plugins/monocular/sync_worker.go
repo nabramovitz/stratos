@@ -44,7 +44,7 @@ func (m *Monocular) syncHelmRepository(endpointID, repoName, url string) error {
 	// Marshal to the index structure
 	var index IndexFile
 
-	loader, err := yaml.NewLoader(resp.Body)
+	loader, err := yaml.NewLoader(limitedBody(resp.Body, m.portalProxy.Env().Int(maxIndexBytesEnvVar, defaultMaxIndexBytes)))
 	if err == nil {
 		err = loader.Load(&index)
 	}
@@ -63,6 +63,9 @@ func (m *Monocular) syncHelmRepository(endpointID, repoName, url string) error {
 		slog.Debug("helm repository sync: processing a chart",
 			"endpoint", endpointID, "repository", repoName, "chart", name)
 		syncRsult := m.procesChartVersions(endpointID, url, repoName, name, chartVersions)
+		if len(syncRsult.Charts) == 0 {
+			continue
+		}
 		latestCharts = append(latestCharts, syncRsult.Latest)
 		allCharts = append(allCharts, syncRsult.Charts...)
 	}
@@ -97,6 +100,13 @@ func (m *Monocular) procesChartVersions(endpoint, repoURL, repoName, name string
 		if sv.LessThanReleaseVersions(latestSemVer) {
 			latestSemVer = &sv
 		}
+	}
+
+	// A chart with no versions has nothing to index.
+	if latestSemVer == nil {
+		slog.Warn("helm chart has no versions, skipping it",
+			"endpoint", endpoint, "repository", repoName, "chart", name)
+		return result
 	}
 
 	latestVersion := latestSemVer.Text

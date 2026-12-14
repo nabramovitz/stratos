@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/cloudfoundry/stratos/src/jetstream/api"
@@ -23,6 +24,7 @@ const (
 	defaultCacheFolder        = "./.helm-cache"
 	artifactHubDisabledEnvVar = "ARTIFACT_HUB_DISABLED"
 	artifactHubDisabled       = "artifactHubDisabled"
+	artifactHubVerifyTLSVar   = "ARTIFACT_HUB_VERIFY_TLS"
 )
 
 // Monocular is a plugin for Monocular
@@ -32,6 +34,12 @@ type Monocular struct {
 	FoundationDBURL string
 	SyncServiceURL  string
 	CacheFolder     string
+
+	// artifactHubSkipTLS skips certificate verification for requests to
+	// Artifact Hub and the Helm repositories its packages name. It is the
+	// inverse of ARTIFACT_HUB_VERIFY_TLS, which defaults to true, so the
+	// zero value verifies.
+	artifactHubSkipTLS bool
 }
 
 type HelmHubChart struct {
@@ -62,6 +70,8 @@ func (m *Monocular) Init() error {
 	} else {
 		m.portalProxy.GetConfig().PluginConfig[artifactHubDisabled] = "false"
 	}
+
+	m.artifactHubSkipTLS = !parseBoolSetting(m.portalProxy.Env().String(artifactHubVerifyTLSVar, ""), true)
 
 	m.CacheFolder = m.portalProxy.Env().String(cacheFolderEnvVar, defaultCacheFolder)
 	folder, err := filepath.Abs(m.CacheFolder)
@@ -175,7 +185,7 @@ func (m *Monocular) AddAdminGroupRoutes(echoGroup *echo.Group) {
 func (m *Monocular) AddSessionGroupRoutes(echoGroup *echo.Group) {
 
 	// ArtifactHub Icon - always get a specific version
-	echoGroup.Any("/monocular/:guid/chartsvc/v1/hub/assets/:repo/:name/:version/logo", m.artifactHubGetIcon)
+	echoGroup.Any("/monocular/:guid/chartsvc/v1/hub/assets/:repo/:name/:version/logo", m.hubIconRoute)
 
 	echoGroup.Any("/monocular/values/:endpoint/:repo/:name/:version", m.getChartValues)
 
@@ -213,7 +223,7 @@ func (m *Monocular) AddSessionGroupRoutes(echoGroup *echo.Group) {
 	chartSvcGroup.GET("/v1/assets/:repo/:chartName/logo", m.getIcon)
 
 	// ArtifactHub
-	chartSvcGroup.Any("/v1/hub/:endpoint/:repo/:name/:version/:file", m.artifactHubGetChartFile)
+	chartSvcGroup.Any("/v1/hub/:endpoint/:repo/:name/:version/:file", m.hubFileRoute)
 
 }
 
@@ -239,6 +249,9 @@ func (m *Monocular) validateExternalMonocularEndpoint(cnsi string) (*api.CNSIRec
 	}
 
 	if endpoint.CNSIType == helmEndpointType && endpoint.SubType != helmRepoEndpointType {
+		if m.artifactHubIsDisabled() {
+			return nil, echo.NewHTTPError(http.StatusInternalServerError, "Artifact Hub is disabled")
+		}
 		return &endpoint, nil
 	}
 
@@ -246,9 +259,60 @@ func (m *Monocular) validateExternalMonocularEndpoint(cnsi string) (*api.CNSIRec
 	// "not enabled". The rename to artifactHubDisabled inverted the meaning
 	// but kept the comparison, so this rejected the request whenever Artifact
 	// Hub was enabled - which is the default.
-	if m.portalProxy.GetConfig().PluginConfig[artifactHubDisabled] == "true" {
+	if m.artifactHubIsDisabled() {
 		return nil, echo.NewHTTPError(http.StatusInternalServerError, "Artifact Hub is disabled")
 	}
 
 	return nil, nil
+}
+
+// artifactHubIsDisabled reports whether the operator has turned Artifact Hub off
+func (m *Monocular) artifactHubIsDisabled() bool {
+	return m.portalProxy.GetConfig().PluginConfig[artifactHubDisabled] == "true"
+}
+
+// requireHubEndpoint checks a request for an Artifact Hub route: the feature
+// must be enabled and guid must be a registered Artifact Hub endpoint that the
+// request's user can see.
+func (m *Monocular) requireHubEndpoint(c *echo.Context, guid string) error {
+	if m.artifactHubIsDisabled() {
+		return echo.NewHTTPError(http.StatusNotFound, "Artifact Hub is disabled")
+	}
+	endpoint, err := m.portalProxy.GetCNSIRecord(guid)
+	if err != nil || endpoint.CNSIType != helmEndpointType || endpoint.SubType != helmHubEndpointType {
+		return echo.NewHTTPError(http.StatusNotFound, "Artifact Hub endpoint not found")
+	}
+	visible, err := m.visibleEndpoints(c)
+	if err != nil {
+		return err
+	}
+	if _, ok := visible[guid]; !ok {
+		return echo.NewHTTPError(http.StatusNotFound, "Artifact Hub endpoint not found")
+	}
+	return nil
+}
+
+// hubIconRoute serves a hub chart icon once the endpoint has been checked
+func (m *Monocular) hubIconRoute(c *echo.Context) error {
+	if err := m.requireHubEndpoint(c, c.Param("guid")); err != nil {
+		return err
+	}
+	return m.artifactHubGetIcon(c)
+}
+
+// hubFileRoute serves a hub chart file once the endpoint has been checked
+func (m *Monocular) hubFileRoute(c *echo.Context) error {
+	if err := m.requireHubEndpoint(c, c.Param("endpoint")); err != nil {
+		return err
+	}
+	return m.artifactHubGetChartFile(c)
+}
+
+// parseBoolSetting reads a boolean setting, using the default when the value
+// is empty or not a boolean.
+func parseBoolSetting(value string, defaultValue bool) bool {
+	if b, err := strconv.ParseBool(strings.TrimSpace(value)); err == nil {
+		return b
+	}
+	return defaultValue
 }

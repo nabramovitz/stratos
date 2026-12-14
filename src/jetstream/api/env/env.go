@@ -10,6 +10,7 @@ package env
 import (
 	"fmt"
 	"strconv"
+	"strings"
 )
 
 // Lookup returns the value for name and whether it was found.
@@ -99,4 +100,36 @@ func (v *VarSet) MustBool(name string) bool {
 		panic(fmt.Errorf("environment variable with name %q could not be parsed", name))
 	}
 	return b
+}
+
+// Bool returns the value for name parsed by strconv.ParseBool, or defaultVal
+// when no source has it or the value does not parse.
+func (v *VarSet) Bool(name string, defaultVal bool) bool {
+	val, ok := v.Lookup(name)
+	if !ok {
+		return defaultVal
+	}
+	b, err := strconv.ParseBool(val)
+	if err != nil {
+		return defaultVal
+	}
+	return b
+}
+
+// Int returns the value for name as a positive integer, or defaultVal when no
+// source has it or the value is not a whole number above zero. It is safe on
+// a nil VarSet, which has no sources.
+func (v *VarSet) Int(name string, defaultVal int64) int64 {
+	if v == nil {
+		return defaultVal
+	}
+	val, ok := v.Lookup(name)
+	if !ok {
+		return defaultVal
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64)
+	if err != nil || n < 1 {
+		return defaultVal
+	}
+	return n
 }

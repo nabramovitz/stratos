@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/cloudfoundry/stratos/src/jetstream/api"
+	"github.com/cloudfoundry/stratos/src/jetstream/repository/tokens"
 )
 
 func (p *portalProxy) DoOidcFlowRequest(cnsiRequest *api.CNSIRequest, req *http.Request) (*http.Response, error) {
@@ -28,6 +29,10 @@ func (p *portalProxy) RefreshOidcToken(skipSSLValidation bool, cnsiGUID, userGUI
 	// Parse out token metadata is there is some, and override some of theser parameters
 
 	var scopes string
+	// An issuer taken from the stored metadata came from a user's kubeconfig:
+	// it is checked, contacted through the guarded client, and never sent the
+	// endpoint's own client credentials.
+	userIssuer := false
 
 	// not logged: raw metadata JSON includes the OAuth client secret
 	// log.Info(userToken.Metadata)
@@ -39,15 +44,20 @@ func (p *portalProxy) RefreshOidcToken(skipSSLValidation bool, cnsiGUID, userGUI
 			// log.Info(metadata.ClientSecret)
 			slog.Info("OIDC token refresh (client secret not logged)", "clientID", metadata.ClientID)
 
+			if len(metadata.IssuerURL) > 0 {
+				if issuerErr := api.ValidateOIDCIssuerURL(metadata.IssuerURL); issuerErr != nil {
+					return t, fmt.Errorf("token refresh refused: %v", issuerErr)
+				}
+				userIssuer = true
+				client, clientSecret = "", ""
+				tokenEndpoint = metadata.IssuerURL
+				tokenEndpointWithPath = fmt.Sprintf("%s/token", tokenEndpoint)
+			}
 			if len(metadata.ClientID) > 0 {
 				client = metadata.ClientID
 			}
 			if len(metadata.ClientSecret) > 0 {
 				clientSecret = metadata.ClientSecret
-			}
-			if len(metadata.IssuerURL) > 0 {
-				tokenEndpoint = metadata.IssuerURL
-				tokenEndpointWithPath = fmt.Sprintf("%s/token", tokenEndpoint)
 			}
 		}
 	}
@@ -59,7 +69,7 @@ func (p *portalProxy) RefreshOidcToken(skipSSLValidation bool, cnsiGUID, userGUI
 		caCert = rec.CACert
 	}
 
-	uaaRes, err := p.getUAATokenWithRefreshToken(skipSSLValidation, caCert, userToken.RefreshToken, client, clientSecret, tokenEndpointWithPath, scopes)
+	uaaRes, err := p.getUAATokenWithRefreshTokenFrom(skipSSLValidation, caCert, userToken.RefreshToken, client, clientSecret, tokenEndpointWithPath, scopes, userIssuer)
 	if err != nil {
 		return t, fmt.Errorf("token refresh request failed: %v", err)
 	}
@@ -76,7 +86,13 @@ func (p *portalProxy) RefreshOidcToken(skipSSLValidation bool, cnsiGUID, userGUI
 	// Copy across the metadata from the original token
 	tokenRecord.Metadata = userToken.Metadata
 
-	err = p.setCNSITokenRecord(cnsiGUID, userGUID, tokenRecord)
+	// Save under the owner of the row that was read, so refreshing a
+	// system-shared token updates it instead of copying it to this user.
+	owner := userGUID
+	if userToken.SystemShared {
+		owner = tokens.SystemSharedUserGuid
+	}
+	err = p.setCNSITokenRecord(cnsiGUID, owner, tokenRecord)
 	if err != nil {
 		return t, fmt.Errorf("couldn't save new token: %v", err)
 	}

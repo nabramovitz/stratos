@@ -7,6 +7,7 @@ import {
   CliTabCommands,
   commandsForTab,
   ORGANIZATION_CLI_COMMANDS,
+  targetCommand,
   SPACE_CLI_COMMANDS,
 } from './cli-commands';
 
@@ -82,5 +83,24 @@ describe('CLI command lists (#6126)', () => {
     expect(CLOUD_FOUNDRY_CLI_COMMANDS.map(t => t.tab)).not.toContain('applications');
     expect(CLOUD_FOUNDRY_CLI_COMMANDS.map(t => t.tab)).not.toContain('services');
     expect(syntaxes(CLOUD_FOUNDRY_CLI_COMMANDS, 'routes')).toEqual(['cf routes --org-level']);
+  });
+});
+
+describe('CLI command names in a POSIX shell', () => {
+  it('builds the cf target line with each name quoted', () => {
+    expect(targetCommand(context)).toBe('cf target -o "my org" -s "my space"');
+    expect(targetCommand({ ...context, orgName: '$(id)', spaceName: 'a`b`' })).toBe("cf target -o '$(id)' -s 'a`b`'");
+  });
+
+  it('keeps each name one argument for spaces, quotes, $, &, ( and ;', () => {
+    const app = (appName: string) => syntaxes(APPLICATION_CLI_COMMANDS, 'variables', { ...context, appName })[0];
+    expect(app('a b')).toBe('cf env "a b"');
+    expect(app('a&b')).toBe('cf env "a&b"');
+    expect(app('a(b);c')).toBe('cf env "a(b);c"');
+    expect(app('a;rm -rf x')).toBe('cf env "a;rm -rf x"');
+    expect(app("it's")).toBe('cf env "it\'s"');
+    expect(app('a"b')).toBe("cf env 'a\"b'");
+    expect(app('$(id)')).toBe("cf env '$(id)'");
+    expect(app("a'$b")).toBe("cf env 'a'\\''$b'");
   });
 });

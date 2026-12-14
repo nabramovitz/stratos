@@ -346,6 +346,9 @@ type Versions struct {
 	BuildDate       string `json:"build_date"`
 	GitCommit       string `json:"git_commit"`
 	GitBranch       string `json:"git_branch"`
+	// SetupTokenRequired is true only while first-run setup is open and needs
+	// a token. The token itself is never sent.
+	SetupTokenRequired bool `json:"setup_token_required,omitempty"`
 }
 
 // AuthEndpointType - Restrict the possible values of the configured
@@ -460,6 +463,8 @@ type PortalConfig struct {
 	CFClientSecret                  string   `configName:"CF_CLIENT_SECRET"`
 	AllowedOrigins                  []string `configName:"ALLOWED_ORIGINS"`
 	CSPPolicy                       string   `configName:"CONSOLE_CSP"`
+	APIHostOverrides                []string `configName:"API_HOST_OVERRIDES"`
+	GitCloneSchemes                 []string `configName:"GIT_CLONE_ALLOWED_SCHEMES"`
 	CSPGitHosts                     []string `configName:"CONSOLE_CSP_GIT_HOSTS"`
 	CSPReportOnlyPolicy             string   `configName:"CONSOLE_CSP_REPORT_ONLY"`
 	CSPReportCollector              string   `configName:"CONSOLE_CSP_REPORT_COLLECTOR"`
@@ -481,26 +486,36 @@ type PortalConfig struct {
 	UIListMaxSize                   int64    `configName:"UI_LIST_MAX_SIZE"`
 	UIListAllowLoadMaxed            bool     `configName:"UI_LIST_ALLOW_LOAD_MAXED"`
 	AutoRefreshCNSITokens           bool     `configName:"AUTOREFRESH_CNSI_TOKENS"`
-	CFAdminIdentifier               string
-	CloudFoundryInfo                *CFInfo
-	HTTPS                           bool
-	EncryptionKeyInBytes            []byte
-	ConsoleVersion                  string
-	IsCloudFoundry                  bool
-	LoginHooks                      []LoginHook
-	SessionStore                    SessionStorer
-	ConsoleConfig                   *ConsoleConfig
-	PluginConfig                    map[string]string
-	DatabaseProviderName            string
-	EnableTechPreview               bool `configName:"ENABLE_TECH_PREVIEW"`
-	CanMigrateDatabaseSchema        bool
-	APIKeysEnabled                  api.APIKeysConfigValue       `configName:"API_KEYS_ENABLED"`
-	HomeViewShowFavoritesOnly       bool                         `configName:"HOME_VIEW_SHOW_FAVORITES_ONLY"`
-	HideNavLogout                   bool                         `configName:"HIDE_NAV_LOGOUT"`
-	EndpointCardConcurrency         int                          `configName:"ENDPOINT_CARD_CONCURRENCY"`
-	EndpointRequestConcurrency      int                          `configName:"ENDPOINT_REQUEST_CONCURRENCY"`
-	AsyncJobTrackingLimitMins       int                          `configName:"ASYNC_JOB_TRACKING_LIMIT_IN_MINS"`
-	UserEndpointsEnabled            api.UserEndpointsConfigValue `configName:"USER_ENDPOINTS_ENABLED"`
+	// LoginRateLimitAttempts is how many login requests one client address may
+	// make in LoginRateLimitWindowInSecs seconds before login answers 429.
+	LoginRateLimitAttempts     int `configName:"LOGIN_RATE_LIMIT_ATTEMPTS"`
+	LoginRateLimitWindowInSecs int `configName:"LOGIN_RATE_LIMIT_WINDOW_IN_SECS"`
+	CFAdminIdentifier          string
+	CloudFoundryInfo           *CFInfo
+	HTTPS                      bool
+	EncryptionKeyInBytes       []byte
+	ConsoleVersion             string
+	IsCloudFoundry             bool
+	LoginHooks                 []LoginHook
+	SessionStore               SessionStorer
+	ConsoleConfig              *ConsoleConfig
+	PluginConfig               map[string]string
+	DatabaseProviderName       string
+	EnableTechPreview          bool `configName:"ENABLE_TECH_PREVIEW"`
+	CanMigrateDatabaseSchema   bool
+	APIKeysEnabled             api.APIKeysConfigValue       `configName:"API_KEYS_ENABLED"`
+	HomeViewShowFavoritesOnly  bool                         `configName:"HOME_VIEW_SHOW_FAVORITES_ONLY"`
+	HideNavLogout              bool                         `configName:"HIDE_NAV_LOGOUT"`
+	EndpointCardConcurrency    int                          `configName:"ENDPOINT_CARD_CONCURRENCY"`
+	EndpointRequestConcurrency int                          `configName:"ENDPOINT_REQUEST_CONCURRENCY"`
+	AsyncJobTrackingLimitMins  int                          `configName:"ASYNC_JOB_TRACKING_LIMIT_IN_MINS"`
+	UserEndpointsEnabled       api.UserEndpointsConfigValue `configName:"USER_ENDPOINTS_ENABLED"`
+	// Size limits on proxied traffic and on JSON request bodies. Unset (zero)
+	// uses the default; see the accessor methods below.
+	ProxyMaxRequestBytes     int64 `configName:"PROXY_MAX_REQUEST_BODY_BYTES"`
+	ProxyMaxResponseBytes    int64 `configName:"PROXY_MAX_RESPONSE_BODY_BYTES"`
+	ProxyMaxEndpointsPerCall int64 `configName:"PROXY_MAX_ENDPOINTS_PER_REQUEST"`
+	APIMaxJSONBodyBytes      int64 `configName:"API_MAX_JSON_BODY_BYTES"`
 	// DiagnosticsEnabled gates the admin-only /pp/v1/admin/diagnostics endpoint.
 	// Off by default in production; opt-in per deployment (dev, staging) via the
 	// DIAGNOSTICS_ENABLED env var. FWT-934.
@@ -509,6 +524,43 @@ type PortalConfig struct {
 	// This depends on the deployment mechanism and the database config
 	// e.g. if running in Cloud Foundry with a shared DB, then only the 0-index application instance
 	// can perform migrations
+}
+
+// Defaults for the size limits above. The proxy carries real uploads (an app
+// bundle, a buildpack), so its body limits are high; the JSON limit applies
+// to the small request bodies of the API's write routes.
+const (
+	DefaultProxyMaxRequestBytes     int64 = 512 << 20
+	DefaultProxyMaxResponseBytes    int64 = 512 << 20
+	DefaultProxyMaxEndpointsPerCall int64 = 100
+	DefaultAPIMaxJSONBodyBytes      int64 = 4 << 20
+)
+
+func positiveOr(v, def int64) int64 {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+// MaxProxyRequestBytes is the largest request body the proxy accepts.
+func (c *PortalConfig) MaxProxyRequestBytes() int64 {
+	return positiveOr(c.ProxyMaxRequestBytes, DefaultProxyMaxRequestBytes)
+}
+
+// MaxProxyResponseBytes is the largest endpoint response the proxy reads.
+func (c *PortalConfig) MaxProxyResponseBytes() int64 {
+	return positiveOr(c.ProxyMaxResponseBytes, DefaultProxyMaxResponseBytes)
+}
+
+// MaxProxyEndpoints is the most endpoints one proxied request may name.
+func (c *PortalConfig) MaxProxyEndpoints() int {
+	return int(positiveOr(c.ProxyMaxEndpointsPerCall, DefaultProxyMaxEndpointsPerCall))
+}
+
+// MaxJSONBodyBytes is the largest body accepted on the JSON write routes.
+func (c *PortalConfig) MaxJSONBodyBytes() int64 {
+	return positiveOr(c.APIMaxJSONBodyBytes, DefaultAPIMaxJSONBodyBytes)
 }
 
 // SetCanPerformMigrations updates the state that records if we can perform Database migrations
@@ -550,8 +602,8 @@ type UpdateEndpointParams struct {
 	// param:"id" binds the :id from the route path (POST /endpoints/:id) —
 	// the resource being POSTed to is the resource being updated. The
 	// form/json/query bindings remain because clients also send the id in
-	// the body to correlate parallel operations; a body id, when present,
-	// overrides the path value (echo binds path params before the body).
+	// the body to correlate parallel operations; updateEndpoint refuses a
+	// body id that differs from the path value.
 	ID            string `json:"id" form:"id" query:"id" param:"id"`
 	Name          string `json:"name" form:"name" query:"name"`
 	SkipSSL       string `json:"skipSSL" form:"skipSSL" query:"skipSSL"`

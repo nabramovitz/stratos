@@ -1,9 +1,9 @@
-import { Component, ChangeDetectionStrategy, input } from '@angular/core';
+import { Component, ChangeDetectionStrategy, computed, input } from '@angular/core';
 
 import { CodeBlockComponent } from '@stratosui/core';
 
 import { CliCommandComponent } from './cli-command/cli-command.component';
-import { CliTabCommands } from './cli-commands';
+import { CliTabCommands, targetCommand } from './cli-commands';
 
 // Context used in the CLI Info template
 export interface CFAppCLIInfoContext {
@@ -33,5 +33,7 @@ export class CliInfoComponent {
   readonly context = input.required<CFAppCLIInfoContext>();
   // The level's commands, one section per tab, shown after Getting Started.
   readonly sections = input<CliTabCommands[]>([]);
+
+  readonly targetLine = computed(() => targetCommand(this.context()));
 }
 

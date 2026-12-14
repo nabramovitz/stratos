@@ -5,6 +5,10 @@
     "console": {
       "type": "object",
       "properties": {
+        "localAdminSkipSSLValidation": {
+          "type": "boolean",
+          "description": "Skip TLS verification when the local admin user is enabled"
+        },
         "techPreview": {
           "type": "boolean",
           "description": "Enable/disable technology preview features"
@@ -43,6 +47,18 @@
         },
         "localAdminPassword": {
           "type": ["string", "null"]
+        },
+        "setupToken": {
+          "type": ["string", "null"]
+        },
+        "setupTokenRequired": {
+          "type": "boolean"
+        },
+        "loginRateLimitAttempts": {
+          "type": ["integer", "null"]
+        },
+        "loginRateLimitWindowInSecs": {
+          "type": ["integer", "null"]
         },
         "nodeSelector": {
           "type": "object"

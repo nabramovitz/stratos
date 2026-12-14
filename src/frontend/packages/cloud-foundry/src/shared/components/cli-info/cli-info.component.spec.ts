@@ -106,6 +106,11 @@ describe('CliInfoComponent', () => {
     ]);
   });
 
+  it('quotes the names in the target line', async () => {
+    expect(await render({ orgName: 'a b' })).toContain('cf target -o "a b" -s "space"');
+    expect(await render({ orgName: '$(id)' })).toContain("cf target -o '$(id)' -s \"space\"");
+  });
+
   it('renders only Getting Started when no sections are given', async () => {
     await render();
     const headings = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('h2')).map(h => h.textContent?.trim());

@@ -10,12 +10,14 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/labstack/echo/v5"
 
 	"github.com/cloudfoundry/stratos/src/jetstream/api"
+	"github.com/cloudfoundry/stratos/src/jetstream/api/config"
 )
 
 // API Host Prefix to replace if the custom header is supplied
@@ -75,17 +77,46 @@ func getPortalUserGUID(c *echo.Context) (string, error) {
 	return portalUserGUIDIntf.(string), nil
 }
 
-func getRequestParts(c *echo.Context) (*http.Request, []byte, error) {
+// getRequestParts reads the request body, refusing more than maxBytes.
+func getRequestParts(c *echo.Context, maxBytes int64) (*http.Request, []byte, error) {
 	slog.Debug("getRequestParts")
 	var body []byte
 	var err error
 	req := c.Request()
 	if bodyReader := req.Body; bodyReader != nil {
-		if body, err = io.ReadAll(bodyReader); err != nil {
+		if body, err = io.ReadAll(http.MaxBytesReader(nil, bodyReader, maxBytes)); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				return nil, nil, echo.NewHTTPError(http.StatusRequestEntityTooLarge, "request body is too large")
+			}
 			return nil, nil, errors.New("failed to read request body")
 		}
 	}
 	return req, body, nil
+}
+
+// requestPartsError keeps the status of a refusal from getRequestParts and
+// reports any other failure as a server error.
+func requestPartsError(err error) error {
+	var he *echo.HTTPError
+	if errors.As(err, &he) {
+		return err
+	}
+	return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
+}
+
+// dedupeEndpoints drops repeated endpoint ids, keeping the first of each.
+func dedupeEndpoints(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, id := range in {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }
 
 func buildJSONResponse(cnsiList []string, responses map[string]*api.CNSIRequest) map[string]*json.RawMessage {
@@ -178,20 +209,66 @@ func (p *portalProxy) buildCNSIRequest(cnsiGUID string, userGUID string, method 
 	cnsiRequest.URL.RawPath = path.Join(cnsiRequest.URL.Path, extraPath)
 	cnsiRequest.URL.Path, _ = url.PathUnescape(cnsiRequest.URL.RawPath)
 
+	// The joined path must stay at or below the endpoint's own path
+	if !pathWithinBase(cnsiRec.APIEndpoint.Path, cnsiRequest.URL.Path) {
+		return cnsiRequest, errors.New("the request path is outside the endpoint path")
+	}
+
 	cnsiRequest.URL.RawQuery = uri.RawQuery
 
 	return cnsiRequest, nil
 }
 
-func (p *portalProxy) validateCNSIList(cnsiList []string) error {
+// pathWithinBase reports whether requestPath, once cleaned, is basePath or
+// sits below it.
+func pathWithinBase(basePath, requestPath string) bool {
+	base := path.Clean("/" + basePath)
+	cleaned := path.Clean("/" + requestPath)
+	if base == "/" {
+		return true
+	}
+	return cleaned == base || strings.HasPrefix(cleaned, base+"/")
+}
+
+// requireVisibleCNSI refuses a GUID that the endpoints list would not show to
+// the request's user, answering as if the endpoint did not exist.
+func (p *portalProxy) requireVisibleCNSI(c *echo.Context, guid string) error {
+	// Without user endpoints every endpoint is a shared one that all users see
+	if p.GetConfig().UserEndpointsEnabled == config.UserEndpointsConfigEnum.Disabled {
+		return nil
+	}
+	visible, err := p.buildCNSIList(c)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(visible, func(r *api.CNSIRecord) bool { return r.GUID == guid }) {
+		return errors.New("endpoint not found")
+	}
+	return nil
+}
+
+func (p *portalProxy) validateCNSIList(c *echo.Context, cnsiList []string) error {
+	_, err := p.loadCNSIList(c, cnsiList)
+	return err
+}
+
+// loadCNSIList returns the records of the listed endpoints, or an error for
+// the first that does not exist or that the request's user cannot see.
+func (p *portalProxy) loadCNSIList(c *echo.Context, cnsiList []string) ([]api.CNSIRecord, error) {
 	slog.Debug("validateCNSIList")
+	records := make([]api.CNSIRecord, 0, len(cnsiList))
 	for _, cnsiGUID := range cnsiList {
-		if _, err := p.GetCNSIRecord(cnsiGUID); err != nil {
-			return err
+		rec, err := p.GetCNSIRecord(cnsiGUID)
+		if err != nil {
+			return nil, err
 		}
+		if err := p.requireVisibleCNSI(c, cnsiGUID); err != nil {
+			return nil, err
+		}
+		records = append(records, rec)
 	}
 
-	return nil
+	return records, nil
 }
 
 func fwdCNSIStandardHeaders(cnsiRequest *api.CNSIRequest, req *http.Request) {
@@ -229,7 +306,13 @@ func (p *portalProxy) ProxyRequest(c *echo.Context, uri *url.URL) (map[string]*a
 	cnsiList := strings.Split(c.Request().Header.Get("x-cap-cnsi-list"), ",")
 	shouldPassthrough := c.Request().Header.Get("x-cap-passthrough") == "true"
 
-	if err := p.validateCNSIList(cnsiList); err != nil {
+	cnsiList = dedupeEndpoints(cnsiList)
+	if limit := p.GetConfig().MaxProxyEndpoints(); len(cnsiList) > limit {
+		return nil, echo.NewHTTPError(http.StatusBadRequest,
+			fmt.Sprintf("too many endpoints in one request: %d (max %d)", len(cnsiList), limit))
+	}
+	cnsiRecords, err := p.loadCNSIList(c, cnsiList)
+	if err != nil {
 		return nil, echo.NewHTTPError(http.StatusBadRequest, err.Error())
 	}
 
@@ -241,9 +324,13 @@ func (p *portalProxy) ProxyRequest(c *echo.Context, uri *url.URL) (map[string]*a
 		return nil, echo.NewHTTPError(http.StatusInternalServerError, err.Error())
 	}
 
-	req, body, err := getRequestParts(c)
+	if err := p.refuseSharedMetricsAccess(cnsiRecords, portalUserGUID); err != nil {
+		return nil, err
+	}
+
+	req, body, err := getRequestParts(c, p.GetConfig().MaxProxyRequestBytes())
 	if err != nil {
-		return nil, echo.NewHTTPError(http.StatusInternalServerError, err.Error())
+		return nil, requestPartsError(err)
 	}
 
 	if shouldPassthrough {
@@ -264,8 +351,8 @@ func (p *portalProxy) ProxyRequest(c *echo.Context, uri *url.URL) (map[string]*a
 		}
 		// Allow the host part of the API URL to be overridden
 		apiHost := c.Request().Header.Get("x-cap-api-host")
-		// Don't allow any '.' chars in the api name
-		if apiHost != "" && !strings.ContainsAny(apiHost, ".") {
+		// Only the hosts in the API_HOST_OVERRIDES list may be substituted
+		if apiHost != "" && slices.Contains(apiHostOverrides(p.GetConfig().APIHostOverrides), apiHost) {
 			// Add trailing . for when we replace
 			apiHost = apiHost + "."
 			// Override the API URL if needed
@@ -433,6 +520,45 @@ func (p *portalProxy) SendProxiedResponse(c *echo.Context, responses map[string]
 	return err
 }
 
+// metricsEndpointType is the type of a Prometheus metrics endpoint.
+const metricsEndpointType = "metrics"
+
+// refuseSharedMetricsAccess stops a user who is not a Stratos administrator
+// from sending arbitrary requests to a metrics endpoint through the generic
+// proxy on the strength of a shared (or absent) token. The metrics routes
+// restrict what such a user may ask for; this route does not. A user with a
+// token of their own is not affected.
+func (p *portalProxy) refuseSharedMetricsAccess(records []api.CNSIRecord, userGUID string) error {
+	for _, rec := range records {
+		if rec.CNSIType != metricsEndpointType {
+			continue
+		}
+		if tr, ok := p.GetCNSITokenRecord(rec.GUID, userGUID); ok && !tr.SystemShared {
+			continue
+		}
+		user, err := p.StratosAuthService.GetUser(userGUID)
+		if err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, "Failed to get user information")
+		}
+		if !user.Admin {
+			return echo.NewHTTPError(http.StatusForbidden, "Only administrators can use this endpoint directly")
+		}
+	}
+	return nil
+}
+
+// defaultAPIHostOverrides lists the values the x-cap-api-host request header
+// may take when API_HOST_OVERRIDES is not set. Each is a host label placed
+// in front of the endpoint's domain.
+var defaultAPIHostOverrides = []string{"autoscaler"}
+
+func apiHostOverrides(configured []string) []string {
+	if len(configured) == 0 {
+		return defaultAPIHostOverrides
+	}
+	return configured
+}
+
 func (p *portalProxy) doRequest(cnsiRequest *api.CNSIRequest, done chan<- *api.CNSIRequest) {
 	slog.Debug("doRequest", "url", cnsiRequest.URL.String(), "endpoint", cnsiRequest.GUID)
 	var body io.Reader
@@ -491,8 +617,15 @@ func (p *portalProxy) doRequest(cnsiRequest *api.CNSIRequest, done chan<- *api.C
 	} else if res.Body != nil {
 		cnsiRequest.StatusCode = res.StatusCode
 		cnsiRequest.Status = res.Status
-		cnsiRequest.Response, cnsiRequest.Error = io.ReadAll(res.Body)
 		defer func() { _ = res.Body.Close() }()
+		limit := p.GetConfig().MaxProxyResponseBytes()
+		cnsiRequest.Response, cnsiRequest.Error = io.ReadAll(io.LimitReader(res.Body, limit+1))
+		if cnsiRequest.Error == nil && int64(len(cnsiRequest.Response)) > limit {
+			cnsiRequest.Response = nil
+			cnsiRequest.StatusCode = http.StatusBadGateway
+			cnsiRequest.Status = "Response too large"
+			cnsiRequest.Error = fmt.Errorf("the endpoint's response is larger than the limit of %d bytes", limit)
+		}
 	}
 
 	// If Status Code >=400, log this as a warning
@@ -535,9 +668,13 @@ func (p *portalProxy) ProxySingleRequest(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
 	}
 
-	req, body, err := getRequestParts(c)
+	req, body, err := getRequestParts(c, p.GetConfig().MaxProxyRequestBytes())
 	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
+		return requestPartsError(err)
+	}
+
+	if err := p.requireVisibleCNSI(c, cnsi); err != nil {
+		return echo.NewHTTPError(http.StatusNotFound, "endpoint not found")
 	}
 
 	done := make(chan *api.CNSIRequest)

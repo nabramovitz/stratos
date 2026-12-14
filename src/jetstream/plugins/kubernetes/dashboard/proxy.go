@@ -116,6 +116,7 @@ func KubeDashboardProxy(c *echo.Context, p api.PortalProxy, config *rest.Config)
 	// WithContext creates a shallow clone of the request with the new context.
 	newReq := req.WithContext(req.Context())
 	newReq.Header = utilnet.CloneHeader(req.Header)
+	scrubForwardedHeaders(newReq.Header)
 	newReq.URL = loc
 
 	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: loc.Scheme, Host: loc.Host})
@@ -125,12 +126,7 @@ func KubeDashboardProxy(c *echo.Context, p api.PortalProxy, config *rest.Config)
 		slog.Debug("received a Kubernetes dashboard proxy response", "url", loc.String(), "status", response.StatusCode)
 		// For the root page, set the session cookie so that the user is automatically logged in from
 		// the login we did manually
-		if len(path) == 0 {
-			// TODO: Check the value for the cookie header - kube dash may well update with the value
-			// that it wants to use
-			cookie := fmt.Sprintf("jweToken=%s; Max-Age=36000", token)
-			response.Header.Set("Set-Cookie", cookie)
-		}
+		setDashboardCookie(response.Header, len(path) == 0, token, strings.TrimSuffix(prefix, "/"))
 		return nil
 	}
 
@@ -138,4 +134,43 @@ func KubeDashboardProxy(c *echo.Context, p api.PortalProxy, config *rest.Config)
 	proxy.ServeHTTP(w, newReq)
 
 	return nil
+}
+
+// setDashboardCookie drops every cookie the dashboard service sets, so the
+// service cannot plant cookies on the Stratos origin, and on the root page
+// sets the jweToken cookie from the login Stratos made. The dashboard's own
+// scripts read that cookie, so it cannot be HttpOnly. It is limited to the
+// dashboard path, sent only over HTTPS and only from Stratos pages, and
+// lasts for the browser session, like the cookie the dashboard writes when
+// it refreshes the token.
+func setDashboardCookie(h http.Header, root bool, token, path string) {
+	h.Del("Set-Cookie")
+	if root {
+		h.Set("Set-Cookie", fmt.Sprintf("jweToken=%s; Path=%s; Secure; SameSite=Strict", token, path))
+	}
+}
+
+// scrubForwardedHeaders removes the browser's Stratos credentials before the
+// request goes to the dashboard service. Only the dashboard's own jweToken
+// cookie is kept.
+func scrubForwardedHeaders(h http.Header) {
+	h.Del("Authorization")
+	h.Del("X-Xsrf-Token")
+	for name := range h {
+		if strings.HasPrefix(strings.ToLower(name), "x-cap-") {
+			h.Del(name)
+		}
+	}
+	var keep []string
+	for _, line := range h.Values("Cookie") {
+		for _, part := range strings.Split(line, ";") {
+			if strings.HasPrefix(strings.TrimSpace(part), "jweToken=") {
+				keep = append(keep, strings.TrimSpace(part))
+			}
+		}
+	}
+	h.Del("Cookie")
+	if len(keep) > 0 {
+		h.Set("Cookie", strings.Join(keep, "; "))
+	}
 }

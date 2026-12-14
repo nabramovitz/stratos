@@ -321,7 +321,7 @@ func main() {
 	slog.Info("HTTP client initialized.")
 
 	// Get the encryption key we need for tokens in the database
-	portalConfig.EncryptionKeyInBytes, err = getEncryptionKey(portalConfig)
+	portalConfig.EncryptionKeyInBytes, err = getEncryptionKey(portalConfig, envLookup)
 	if err != nil {
 		slog.Error("unable to resolve the encryption key", "error", err)
 		os.Exit(1)
@@ -622,14 +622,15 @@ func showSSOConfig(portalProxy *portalProxy) {
 	slog.Info(fmt.Sprintf("... SSO Redirect Allow-list : %s", portalProxy.Config.SSOAllowList))
 }
 
-func getEncryptionKey(pc api.PortalConfig) ([]byte, error) {
+func getEncryptionKey(pc api.PortalConfig, lookup *env.VarSet) ([]byte, error) {
 	slog.Debug("getEncryptionKey")
 
 	// If it exists in "EncryptionKey" we must be in compose; use it.
 	if len(pc.EncryptionKey) > 0 {
 		if strings.EqualFold(string(pc.EncryptionKey), defaultEncryptionKey) {
-			slog.Warn("ENCRYPTION_KEY is the well-known default from config.example; " +
-				"the token store is encrypted with a publicly-known key. " +
+			slog.Warn("ENCRYPTION_KEY is the publicly known default key that older " +
+				"packages shipped; the token store is protected by a key anyone can look up. " +
+				"It is still accepted so existing installs keep working. " +
 				"Generate a unique key with: openssl rand -hex 32. " +
 				"Changing ENCRYPTION_KEY once tokens have been stored makes all " +
 				"existing encrypted data unreadable; affected endpoints must be " +
@@ -645,7 +646,7 @@ func getEncryptionKey(pc api.PortalConfig) ([]byte, error) {
 
 	// Check we have volume and filename
 	if len(pc.EncryptionKeyVolume) == 0 && len(pc.EncryptionKeyFilename) == 0 {
-		return nil, errors.New("you must configure either an Encryption key or the Encryption key filename")
+		return localEncryptionKey(lookup)
 	}
 
 	// Read the key from the shared volume
@@ -742,6 +743,21 @@ func loadPortalConfig(pc api.PortalConfig, env *env.VarSet) (api.PortalConfig, e
 		slog.Warn(warning)
 	}
 	pc.AsyncJobTrackingLimitMins = limit
+
+	if pc.LoginRateLimitAttempts <= 0 {
+		pc.LoginRateLimitAttempts = defaultLoginRateLimitAttempts
+	}
+	if pc.LoginRateLimitWindowInSecs <= 0 {
+		pc.LoginRateLimitWindowInSecs = defaultLoginRateLimitWindowInSecs
+	}
+	// Only these host labels may be put in front of an endpoint's domain by
+	// the x-cap-api-host request header.
+	pc.APIHostOverrides = apiHostOverrides(pc.APIHostOverrides)
+
+	// URL schemes a git clone for a deployment may use.
+	if len(pc.GitCloneSchemes) == 0 {
+		pc.GitCloneSchemes = []string{"http", "https"}
+	}
 
 	// Default to standard timeout if the mutating one is not configured
 	if pc.HTTPClientTimeoutMutatingInSecs == 0 {
@@ -860,16 +876,6 @@ func detectTLSCert(pc api.PortalConfig) (string, string, error) {
 	certFilename := "pproxy.crt"
 	certKeyFilename := "pproxy.key"
 
-	// If there's a developer cert/key, use that instead of using what's in the
-	// config. This is to bypass an issue with docker-compose not being able to
-	// handle multi-line variables in an env_file
-	devCertsDir := "dev-certs/"
-	_, errDevcert := os.Stat(devCertsDir + certFilename)
-	_, errDevkey := os.Stat(devCertsDir + certKeyFilename)
-	if errDevcert == nil && errDevkey == nil {
-		return devCertsDir + certFilename, devCertsDir + certKeyFilename, nil
-	}
-
 	// Check if certificate have been provided as files (as is the case in kubernetes)
 	if pc.TLSCertPath != "" && pc.TLSCertKeyPath != "" {
 		slog.Info("Using TLS cert", "cert", pc.TLSCertPath, "key", pc.TLSCertKeyPath)
@@ -881,13 +887,31 @@ func detectTLSCert(pc api.PortalConfig) (string, string, error) {
 		return pc.TLSCertPath, pc.TLSCertKeyPath, nil
 	}
 
-	err := os.WriteFile(certFilename, []byte(pc.TLSCert), 0600)
-	if err != nil {
-		return "", "", err
+	// A certificate supplied inline in the configuration comes next.
+	if pc.TLSCert != "" && pc.TLSCertKey != "" {
+		if err := os.WriteFile(certFilename, []byte(pc.TLSCert), 0600); err != nil {
+			return "", "", err
+		}
+		if err := os.WriteFile(certKeyFilename, []byte(pc.TLSCertKey), 0600); err != nil {
+			return "", "", err
+		}
+		return certFilename, certKeyFilename, nil
 	}
 
-	err = os.WriteFile(certKeyFilename, []byte(pc.TLSCertKey), 0600)
-	if err != nil {
+	// A developer cert/key is used only when nothing was configured. This
+	// also bypasses docker-compose being unable to handle multi-line variables
+	// in an env_file.
+	devCertsDir := "dev-certs/"
+	_, errDevcert := os.Stat(devCertsDir + certFilename)
+	_, errDevkey := os.Stat(devCertsDir + certKeyFilename)
+	if errDevcert == nil && errDevkey == nil {
+		return devCertsDir + certFilename, devCertsDir + certKeyFilename, nil
+	}
+
+	// Nothing configured: make a certificate private to this installation.
+	slog.Warn("No TLS certificate is configured; generating a self-signed certificate. " +
+		"Set CONSOLE_PROXY_CERT_PATH and CONSOLE_PROXY_CERT_KEY_PATH to use your own.")
+	if err := writeSelfSignedCert(certFilename, certKeyFilename); err != nil {
 		return "", "", err
 	}
 	return certFilename, certKeyFilename, nil
@@ -1264,7 +1288,7 @@ func (p *portalProxy) registerRoutes(e *echo.Echo, needSetupMiddleware bool) {
 	}
 
 	loginAuthGroup := pp.Group("/v1/auth")
-	loginAuthGroup.POST("/login/uaa", p.consoleLogin)
+	loginAuthGroup.POST("/login/uaa", p.consoleLogin, p.loginGuardMiddleware())
 	loginAuthGroup.POST("/logout", p.consoleLogout)
 
 	// SSO Routes will only respond if SSO is enabled
@@ -1289,6 +1313,12 @@ func (p *portalProxy) registerRoutes(e *echo.Echo, needSetupMiddleware bool) {
 
 	// All routes in the session group need the user to be authenticated
 	sessionGroup := pp.Group("/v1")
+	// The routes here take small JSON bodies, so cap them. The proxy carries
+	// real uploads and has its own limit (PROXY_MAX_REQUEST_BODY_BYTES).
+	sessionGroup.Use(middleware.BodyLimitWithConfig(middleware.BodyLimitConfig{
+		Skipper:    jsonBodyLimitSkipper,
+		LimitBytes: p.Config.MaxJSONBodyBytes(),
+	}))
 	sessionGroup.Use(p.sessionMiddleware())
 	sessionGroup.Use(p.xsrfMiddleware())
 
@@ -1587,4 +1617,10 @@ func (portalProxy *portalProxy) SetStoreFactory(f api.StoreFactory) api.StoreFac
 func (portalProxy *portalProxy) SetRefreshRoutineContext(ctx context.Context, cancel context.CancelFunc) {
 	portalProxy.refreshRoutines.context = ctx
 	portalProxy.refreshRoutines.cancel = cancel
+}
+
+// jsonBodyLimitSkipper exempts the proxy routes, whose request bodies are
+// limited separately, from the small-body limit of the other session routes.
+func jsonBodyLimitSkipper(c *echo.Context) bool {
+	return strings.HasPrefix(c.Request().URL.Path, "/pp/v1/proxy/") || c.Request().URL.Path == "/pp/v1/proxy"
 }

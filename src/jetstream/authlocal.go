@@ -116,6 +116,16 @@ func (a *localAuth) GetUser(userGUID string) (*api.ConnectedUser, error) {
 	return connectdUser, nil
 }
 
+// VerifyAPIKeyOwner checks that the local user who owns an API key still exists.
+func (a *localAuth) VerifyAPIKeyOwner(userGUID string) error {
+	localUsersRepo, err := localusers.NewPgsqlLocalUsersRepository(a.databaseConnectionPool)
+	if err != nil {
+		return err
+	}
+	_, err = localUsersRepo.FindPasswordHash(userGUID)
+	return err
+}
+
 func (a *localAuth) BeforeVerifySession(c *echo.Context) {}
 
 // VerifySession verifies the session the specified local user, currently just verifies user exists
@@ -155,6 +165,9 @@ func (a *localAuth) localLogin(c *echo.Context) (string, string, error) {
 	// Get the GUID for the specified user
 	guid, err := localUsersRepo.FindUserGUID(username)
 	if err != nil {
+		// Take as long as a known user would, so the timing does not say
+		// whether the user exists.
+		_ = crypto.BurnPasswordCheck(password)
 		return guid, username, fmt.Errorf("access Denied - Invalid username/password credentials")
 	}
 

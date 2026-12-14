@@ -100,7 +100,7 @@ func (m *Monocular) fetchChartsFromArtifactHub(c *echo.Context, endpointID strin
 	}
 
 	// Fetch index of charts usign the search API
-	httpClient := m.portalProxy.GetHttpClient(true, "")
+	httpClient := m.portalProxy.GetHttpClient(m.artifactHubSkipTLS, "")
 	resp, err := httpClient.Get(searchURL)
 	if err != nil {
 		return err
@@ -395,7 +395,7 @@ func (m *Monocular) artifactHubGetIcon(c *echo.Context) error {
 
 		// Now download the icon
 		iconURL := fmt.Sprintf("https://artifacthub.io/image/%s", hubInfo.IconID)
-		contentType, err = m.downloadFile(iconFilePath, iconURL)
+		contentType, err = m.downloadFile(iconFilePath, iconURL, m.portalProxy.Env().Int(maxIconBytesEnvVar, defaultMaxIconBytes))
 		if err != nil {
 			return sendPlaceHolderIcon(c)
 		}
@@ -468,7 +468,7 @@ func (m *Monocular) artifactHubGetPackageInfo(endpointID, repo, name, version st
 
 	if fetch {
 		infoURL := fmt.Sprintf("https://artifacthub.io/api/v1/packages/helm/%s/%s%s", repo, name, versionPart)
-		httpClient := m.portalProxy.GetHttpClient(true, "")
+		httpClient := m.portalProxy.GetHttpClient(m.artifactHubSkipTLS, "")
 		resp, err := httpClient.Get(infoURL)
 		if err != nil {
 			return nil, err
@@ -558,7 +558,7 @@ func filterSourceLinks(links []Repo) []string {
 
 // Download the Helm Repository index and look for the specified chart and version and return the download URL for the chart
 func (m *Monocular) getChartURL(repoURL, name, version string) (string, error) {
-	httpClient := m.portalProxy.GetHttpClient(true, "")
+	httpClient := m.portalProxy.GetGuardedHttpClient(m.artifactHubSkipTLS)
 
 	helmIndexURL := joinURL(repoURL, "index.yaml")
 	resp, err := httpClient.Get(helmIndexURL)
@@ -574,7 +574,7 @@ func (m *Monocular) getChartURL(repoURL, name, version string) (string, error) {
 
 	// Marshal to the index structure
 	var index IndexFile
-	loader, err := yaml.NewLoader(resp.Body)
+	loader, err := yaml.NewLoader(limitedBody(resp.Body, m.portalProxy.Env().Int(maxIndexBytesEnvVar, defaultMaxIndexBytes)))
 	if err == nil {
 		err = loader.Load(&index)
 	}

@@ -182,12 +182,29 @@ spec:
         - name: AUTO_REG_CF_URL
           value: {{ .Values.console.autoRegisterCF }}
         {{- end }}
+        # First-run setup token. Read it with:
+        #   kubectl get secret {{ .Release.Name }}-secret -n {{ .Release.Namespace }} -o jsonpath='{.data.setupToken}' | base64 -d
+        - name: SETUP_TOKEN_REQUIRED
+          value: {{ ternary "false" "true" (eq (toString .Values.console.setupTokenRequired) "false") | quote }}
+        - name: SETUP_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: "{{ .Release.Name }}-secret"
+              key: setupToken
+        {{- if .Values.console.loginRateLimitAttempts }}
+        - name: LOGIN_RATE_LIMIT_ATTEMPTS
+          value: {{ .Values.console.loginRateLimitAttempts | quote }}
+        {{- end }}
+        {{- if .Values.console.loginRateLimitWindowInSecs }}
+        - name: LOGIN_RATE_LIMIT_WINDOW_IN_SECS
+          value: {{ .Values.console.loginRateLimitWindowInSecs | quote }}
+        {{- end }}
         # Local admin user
         {{- if .Values.console.localAdminPassword }}
         - name: CONSOLE_ADMIN_SCOPE 
           value: stratos.admin
         - name: SKIP_SSL_VALIDATION 
-          value: "true"
+          value: {{ eq (toString .Values.console.localAdminSkipSSLValidation) "true" | quote }}
         - name: AUTH_ENDPOINT_TYPE 
           value: local
         - name: LOCAL_USER 
@@ -208,7 +225,7 @@ spec:
         - name: CONSOLE_ADMIN_SCOPE
           value: {{ default "cloud_controller.admin" .Values.uaa.consoleAdminIdentifier }}
         - name: SKIP_SSL_VALIDATION 
-          value: {{default "true" .Values.uaa.skipSSLValidation | quote}}
+          value: {{ eq (toString .Values.uaa.skipSSLValidation) "true" | quote }}
         {{- else if or .Values.env.UAA_HOST .Values.env.DOMAIN }}          
         - name: UAA_ENDPOINT 
           value: {{ template "scfUaaEndpoint" . }}
@@ -219,14 +236,14 @@ spec:
         - name: CONSOLE_ADMIN_SCOPE 
           value: cloud_controller.admin
         - name: SKIP_SSL_VALIDATION 
-          value: "true"
+          value: {{ eq (toString .Values.uaa.skipSSLValidation) "true" | quote }}
         {{- else if .Values.uaa.host }}  
         - name: UAA_ENDPOINT 
           value: {{default "https://" .Values.uaa.protocol}}{{.Values.uaa.host}}:{{.Values.uaa.port}}
         - name: CONSOLE_ADMIN_SCOPE 
           value: {{.Values.uaa.consoleAdminIdentifier}}
         - name: SKIP_SSL_VALIDATION 
-          value: {{default "true" .Values.uaa.skipSSLValidation | quote}}
+          value: {{ eq (toString .Values.uaa.skipSSLValidation) "true" | quote }}
         {{- end }}
         {{- end }}
         {{- if .Values.console.cookieDomain }}{{ if ne .Values.console.cookieDomain "-" }}
@@ -290,6 +307,10 @@ spec:
           value: {{ default "disabled" .Values.console.userEndpointsEnabled | quote }}
         - name: HELM_CACHE_FOLDER
           value: /helm-cache
+        {{- range $name, $value := .Values.limits }}
+        - name: {{ $name | quote }}
+          value: {{ $value | toString | quote }}
+        {{- end }}
         {{- if .Values.console.ui }}
         {{- if .Values.console.ui.listMaxSize }}
         - name: UI_LIST_MAX_SIZE
@@ -314,6 +335,16 @@ spec:
           value: "{{.Values.console.kubeDashboardImage}}"        
         - name: ARTIFACT_HUB_DISABLED
           value: {{ default "false" .Values.console.artifactHubDisabled | quote }}
+        {{- if .Values.console.apiHostOverrides }}
+        - name: API_HOST_OVERRIDES
+          value: {{ .Values.console.apiHostOverrides | quote }}
+        {{- end }}
+        {{- if .Values.console.gitCloneAllowedSchemes }}
+        - name: GIT_CLONE_ALLOWED_SCHEMES
+          value: {{ .Values.console.gitCloneAllowedSchemes | quote }}
+        {{- end }}
+        - name: ARTIFACT_HUB_VERIFY_TLS
+          value: {{ .Values.console.artifactHubVerifyTLS | quote }}
         {{- include "stratosJetstreamEnv" . | indent 8 }}
         readinessProbe:
           httpGet:
@@ -341,14 +372,41 @@ spec:
         {{- end }}
         - mountPath: /helm-cache
           name: helm-cache-volume          
+        {{- if and (not .Values.console.uiMountServiceAccountToken) (eq (printf "%s" .Values.kube.auth) "rbac") (.Capabilities.APIVersions.Has "rbac.authorization.k8s.io/v1") }}
+        - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          name: stratos-sa-token
+          readOnly: true
+        {{- end }}
       {{- if and .Values.kube.registry.username .Values.kube.registry.password }}
       imagePullSecrets:
       - name: {{.Values.dockerRegistrySecret}}
       {{- end }}
       {{- if and (eq (printf "%s" .Values.kube.auth) "rbac") (.Capabilities.APIVersions.Has "rbac.authorization.k8s.io/v1") }}
       serviceAccountName: "stratos"
+      {{- if not .Values.console.uiMountServiceAccountToken }}
+      # Only the jetstream container is given the token (projected below).
+      automountServiceAccountToken: false
+      {{- end }}
       {{- end }}
       volumes:
+      {{- if and (not .Values.console.uiMountServiceAccountToken) (eq (printf "%s" .Values.kube.auth) "rbac") (.Capabilities.APIVersions.Has "rbac.authorization.k8s.io/v1") }}
+      - name: stratos-sa-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: token
+              expirationSeconds: 3607
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+              - key: ca.crt
+                path: ca.crt
+          - downwardAPI:
+              items:
+              - path: namespace
+                fieldRef:
+                  fieldPath: metadata.namespace
+      {{- end }}
       - name: "{{ .Release.Name }}-encryption-key-volume"
         secret:
           secretName: "{{ .Release.Name }}-key"

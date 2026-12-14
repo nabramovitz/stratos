@@ -103,8 +103,9 @@ func (cfAppPush *CFAppPush) deploy(echoContext *echo.Context) error {
 	}
 	slog.Debug("cf push: upgraded the deploy request to a web socket", "endpoint", cnsiGUID)
 	// The file/folder upload protocol sends each file as one whole binary
-	// message, so no read limit can be safely applied to this socket
-	clientWebSocket.SetReadLimit(-1)
+	// message, so the limit must be at least the largest single file.
+	limits := loadUploadLimits(cfAppPush.portalProxy.Env())
+	clientWebSocket.SetReadLimit(limits.MaxMessageBytes)
 	readCtx := echoContext.Request().Context()
 	defer func() { _ = clientWebSocket.CloseNow() }()
 
@@ -143,11 +144,11 @@ func (cfAppPush *CFAppPush) deploy(echoContext *echo.Context) error {
 	// Get the source, depending on the source type
 	switch msg.Type {
 	case SOURCE_GITSCM:
-		stratosProject, appDir, err = cfAppPush.getGitSCMSource(clientWebSocket, tempDir, msg, userGUID)
+		stratosProject, appDir, err = cfAppPush.getGitSCMSource(clientWebSocket, tempDir, msg, userGUID, limits.GitTimeout)
 	case SOURCE_FOLDER:
-		stratosProject, appDir, err = getFolderSource(readCtx, clientWebSocket, tempDir, msg)
+		stratosProject, appDir, err = getFolderSource(readCtx, clientWebSocket, tempDir, msg, limits)
 	case SOURCE_GITURL:
-		stratosProject, appDir, err = getGitURLSource(clientWebSocket, tempDir, msg)
+		stratosProject, appDir, err = getGitURLSource(clientWebSocket, tempDir, msg, gitCloneSchemes(cfAppPush.portalProxy.GetConfig().GitCloneSchemes), limits.GitTimeout)
 	case SOURCE_DOCKER_IMG:
 		stratosProject, appDir, err = getDockerURLSource(clientWebSocket, tempDir, msg)
 	default:
@@ -306,7 +307,12 @@ func safeUploadJoin(base, name string) (string, error) {
 	return filepath.Join(base, name), nil
 }
 
-func getFolderSource(readCtx context.Context, clientWebSocket *websocket.Conn, tempDir string, msg SocketMessage) (StratosProject, string, error) {
+func getFolderSource(parentCtx context.Context, clientWebSocket *websocket.Conn, tempDir string, msg SocketMessage, limits uploadLimits) (StratosProject, string, error) {
+	// The whole upload, including waits for the client's acknowledgements,
+	// has a deadline so a stalled client cannot hold the push open.
+	readCtx, cancel := context.WithTimeout(parentCtx, limits.Timeout)
+	defer cancel()
+
 	// The msg data is JSON for the Folder info
 	info := FolderSourceInfo{
 		WaitAfterUpload: false,
@@ -315,6 +321,11 @@ func getFolderSource(readCtx context.Context, clientWebSocket *websocket.Conn, t
 	if err := json.Unmarshal([]byte(msg.Message), &info); err != nil {
 		return StratosProject{}, tempDir, err
 	}
+
+	if info.Files < 0 || int64(info.Files) > limits.MaxFiles || int64(len(info.Folders)) > limits.MaxFiles {
+		return StratosProject{}, tempDir, fmt.Errorf("too many files to push (limit %d)", limits.MaxFiles)
+	}
+	budget := &byteBudget{left: limits.MaxBytes}
 
 	// Create all of the folders
 	for _, folder := range info.Folders {
@@ -361,6 +372,10 @@ func getFolderSource(readCtx context.Context, clientWebSocket *websocket.Conn, t
 			return StratosProject{}, tempDir, errors.New("expecting binary file data")
 		}
 
+		if !budget.take(int64(len(p))) {
+			return StratosProject{}, tempDir, errUploadTooLarge
+		}
+
 		// Write the file
 		path, joinErr := safeUploadJoin(tempDir, msg.Message)
 		if joinErr != nil {
@@ -394,7 +409,7 @@ func getFolderSource(readCtx context.Context, clientWebSocket *websocket.Conn, t
 			return StratosProject{}, tempDir, err
 		}
 
-		err = unarchive(lastFilePath, unpackPath)
+		err = unarchive(lastFilePath, unpackPath, limits)
 		if err != nil {
 			return StratosProject{}, tempDir, err
 		}
@@ -438,7 +453,7 @@ func getFolderSource(readCtx context.Context, clientWebSocket *websocket.Conn, t
 	return stratosProject, tempDir, nil
 }
 
-func (cfAppPush *CFAppPush) getGitSCMSource(clientWebSocket *websocket.Conn, tempDir string, msg SocketMessage, userGUID string) (StratosProject, string, error) {
+func (cfAppPush *CFAppPush) getGitSCMSource(clientWebSocket *websocket.Conn, tempDir string, msg SocketMessage, userGUID string, gitTimeout time.Duration) (StratosProject, string, error) {
 	var (
 		err error
 	)
@@ -463,6 +478,10 @@ func (cfAppPush *CFAppPush) getGitSCMSource(clientWebSocket *websocket.Conn, tem
 		cnsiRecord, err := cfAppPush.portalProxy.GetCNSIRecord(info.EndpointGUID)
 		if err != nil {
 			return StratosProject{}, tempDir, errors.New("failed to find endpoint with guid " + info.EndpointGUID)
+		}
+
+		if cnsiRecord.APIEndpoint == nil || !credentialsMayBeSentTo(parsedURL, cnsiRecord.APIEndpoint.Hostname()) {
+			return StratosProject{}, tempDir, errors.New("the repository URL is not on the host of the selected endpoint")
 		}
 
 		skipSSL = cnsiRecord.SkipSSLValidation
@@ -509,14 +528,15 @@ func (cfAppPush *CFAppPush) getGitSCMSource(clientWebSocket *websocket.Conn, tem
 	slog.Debug("cf push: SCM source",
 		"scm", info.SCM, "project", info.Project, "branch", info.Branch, "url", loggerURL)
 	cloneDetails := CloneDetails{
-		Url:         cloneURL,
-		LoggerUrl:   loggerURL,
-		Branch:      info.Branch,
-		Commit:      info.CommitHash,
-		SkipSSL:     skipSSL,
-		AccessToken: info.AccessToken,
+		AllowedSchemes: gitCloneSchemes(cfAppPush.portalProxy.GetConfig().GitCloneSchemes),
+		Url:            cloneURL,
+		LoggerUrl:      loggerURL,
+		Branch:         info.Branch,
+		Commit:         info.CommitHash,
+		SkipSSL:        skipSSL,
+		AccessToken:    info.AccessToken,
 	}
-	info.CommitHash, err = cloneRepository(cloneDetails, clientWebSocket, tempDir)
+	info.CommitHash, err = cloneRepository(cloneDetails, clientWebSocket, tempDir, gitTimeout)
 	if err != nil {
 		return StratosProject{}, tempDir, err
 	}
@@ -525,14 +545,15 @@ func (cfAppPush *CFAppPush) getGitSCMSource(clientWebSocket *websocket.Conn, tem
 
 	// Return a string that can be added to the manifest as an application env var to trace where the source originated
 	info.Timestamp = time.Now().Unix()
+	// The access token was needed to clone; it is not recorded in the app env.
 	stratosProject := StratosProject{
-		DeploySource: info,
+		DeploySource: withoutAccessToken(info),
 	}
 
 	return stratosProject, tempDir, nil
 }
 
-func getGitURLSource(clientWebSocket *websocket.Conn, tempDir string, msg SocketMessage) (StratosProject, string, error) {
+func getGitURLSource(clientWebSocket *websocket.Conn, tempDir string, msg SocketMessage, allowedSchemes []string, gitTimeout time.Duration) (StratosProject, string, error) {
 
 	var (
 		err error
@@ -547,11 +568,12 @@ func getGitURLSource(clientWebSocket *websocket.Conn, tempDir string, msg Socket
 
 	slog.Debug("cf push: git URL source", "url", info.Url, "branch", info.Branch)
 	cloneDetails := CloneDetails{
-		Url:    info.Url,
-		Branch: info.Branch,
-		Commit: info.CommitHash,
+		AllowedSchemes: allowedSchemes,
+		Url:            info.Url,
+		Branch:         info.Branch,
+		Commit:         info.CommitHash,
 	}
-	info.CommitHash, err = cloneRepository(cloneDetails, clientWebSocket, tempDir)
+	info.CommitHash, err = cloneRepository(cloneDetails, clientWebSocket, tempDir, gitTimeout)
 	if err != nil {
 		return StratosProject{}, tempDir, err
 	}
@@ -657,7 +679,7 @@ func (cfAppPush *CFAppPush) getConfigData(echoContext *echo.Context, cnsiGUID st
 	return config, nil
 }
 
-func cloneRepository(cloneDetails CloneDetails, clientWebSocket *websocket.Conn, tempDir string) (string, error) {
+func cloneRepository(cloneDetails CloneDetails, clientWebSocket *websocket.Conn, tempDir string, gitTimeout time.Duration) (string, error) {
 
 	if len(cloneDetails.Branch) == 0 {
 		err := errors.New("no branch supplied")
@@ -666,10 +688,17 @@ func cloneRepository(cloneDetails CloneDetails, clientWebSocket *websocket.Conn,
 		return "", err
 	}
 
-	vcsGit := GetVCS()
-	if len(cloneDetails.AccessToken) > 0 {
-		vcsGit = GetVCS(withAccessToken(cloneDetails.AccessToken))
+	if err := validateCloneURL(cloneDetails.Url, cloneDetails.AllowedSchemes); err != nil {
+		slog.Info("cf push: refusing to clone the repository", "url", cloneDetails.LoggerUrl, "error", err)
+		sendErrorMessage(clientWebSocket, err, CLOSE_FAILED_CLONE)
+		return "", err
 	}
+
+	opts := []vcsOptions{withAllowedProtocols(cloneDetails.AllowedSchemes), withTimeout(gitTimeout)}
+	if len(cloneDetails.AccessToken) > 0 {
+		opts = append(opts, withAccessToken(cloneDetails.AccessToken))
+	}
+	vcsGit := GetVCS(opts...)
 
 	err := vcsGit.Create(cloneDetails.SkipSSL, tempDir, cloneDetails.Url, cloneDetails.Branch)
 	if err != nil {
@@ -706,15 +735,17 @@ func getCommit(cloneDetails CloneDetails, clientWebSocket *websocket.Conn, tempD
 
 }
 
-// Check if file exists
-func fileExists(filename string) bool {
-	info, err := os.Stat(filename)
+// isRegularFile reports whether filename is a regular file. A symbolic link
+// does not count: a cloned repository can hold links with any target, and the
+// manifest is read and rewritten in place.
+func isRegularFile(filename string) bool {
+	info, err := os.Lstat(filename)
 	if err != nil {
 		// Not just IsNotExist: any other stat error (permission denied,
-		// ENOTDIR, symlink loop) leaves info nil and panics below.
+		// ENOTDIR) leaves info nil and panics below.
 		return false
 	}
-	return !info.IsDir()
+	return info.Mode().IsRegular()
 }
 
 var errNoManifest = errors.New("no manifest.yml or manifest.yaml was found and no application name was given")
@@ -730,11 +761,36 @@ func writeMinimalManifest(dir, appName string) (string, error) {
 		return "", err
 	}
 	manifestPath := filepath.Join(dir, "manifest.yml")
-	if err := os.WriteFile(manifestPath, marshalledYaml, 0600); err != nil {
+	// Remove whatever is there (a link is removed, not followed) and create the
+	// file exclusively so the write cannot land on a link's target.
+	if err := os.Remove(manifestPath); err != nil && !os.IsNotExist(err) {
+		slog.Warn("cf push: failed to replace the manifest path", "path", manifestPath, "error", err)
+		return "", err
+	}
+	if err := writeNewFile(manifestPath, marshalledYaml); err != nil {
 		slog.Warn("cf push: failed to write the generated manifest", "path", manifestPath, "error", err)
 		return "", err
 	}
 	return manifestPath, nil
+}
+
+// withoutAccessToken returns a copy of info with the access token blanked.
+func withoutAccessToken(info GitSCMSourceInfo) GitSCMSourceInfo {
+	info.AccessToken = ""
+	return info
+}
+
+// writeNewFile creates path, failing if it already exists, and writes data.
+func writeNewFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close() // the write error is the one to report
+		return err
+	}
+	return f.Close()
 }
 
 // locateManifest finds manifest.yml or manifest.yaml in the root of the app.
@@ -743,7 +799,7 @@ func writeMinimalManifest(dir, appName string) (string, error) {
 // source metadata and route override still have a manifest to go into.
 func locateManifest(repoPath, appName string) (string, bool, error) {
 	for _, name := range []string{"manifest.yml", "manifest.yaml"} {
-		if manifestPath := filepath.Join(repoPath, name); fileExists(manifestPath) {
+		if manifestPath := filepath.Join(repoPath, name); isRegularFile(manifestPath) {
 			return manifestPath, false, nil
 		}
 	}

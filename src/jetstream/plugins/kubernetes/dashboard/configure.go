@@ -12,9 +12,10 @@ import (
 
 	"github.com/cloudfoundry/stratos/src/jetstream/api"
 	"go.yaml.in/yaml/v4"
+	rbacv1 "k8s.io/api/rbac/v1"
 )
 
-const dashboardInstallYAMLDownloadURL = "https://raw.githubusercontent.com/kubernetes/dashboard/v2.0.3/aio/deploy/recommended.yaml"
+const dashboardInstallYAMLDownloadURL = "https://raw.githubusercontent.com/kubernetes/dashboard/v2.7.0/aio/deploy/recommended.yaml"
 
 // Service Account definition - as per kube dashboard docs
 const serviceAccountDefinition = `{
@@ -25,6 +26,25 @@ const serviceAccountDefinition = `{
 		"namespace": "$NAMESPACE",
 		"labels": {
 			"stratos-role": "kubernetes-dashboard-user"
+		}
+	}
+}`
+
+// Token Secret for the Service Account. Kubernetes 1.24 and later no longer
+// create one with the account, so Stratos asks for it; the token controller
+// fills in the token and deletes the secret with the account.
+const serviceAccountTokenDefinition = `{
+	"apiVersion": "v1",
+	"kind": "Secret",
+	"type": "kubernetes.io/service-account-token",
+	"metadata": {
+		"name": "stratos-dashboard-user-token",
+		"namespace": "$NAMESPACE",
+		"labels": {
+			"stratos-role": "kubernetes-dashboard-user"
+		},
+		"annotations": {
+			"kubernetes.io/service-account.name": "stratos-dashboard-user"
 		}
 	}
 }`
@@ -82,6 +102,17 @@ func CreateServiceAccount(p api.PortalProxy, endpointGUID, userGUID string) erro
 		return fmt.Errorf("Unable to create Service Account - unexpected response from API: %d", response.StatusCode)
 	}
 
+	target = fmt.Sprintf("api/v1/namespaces/%s/secrets", namespace)
+	response, err = p.DoProxySingleRequest(endpointGUID, userGUID, "POST", target, headers,
+		replaceNamespace(serviceAccountTokenDefinition, namespace))
+	if err != nil {
+		return err
+	}
+
+	if response.StatusCode != 201 {
+		return fmt.Errorf("Unable to create Service Account token - unexpected response from API: %d", response.StatusCode)
+	}
+
 	target = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings"
 	response, err = p.DoProxySingleRequest(endpointGUID, userGUID, "POST", target, headers,
 		replaceNamespace(clusterRoleBindingDefinition, namespace))
@@ -101,29 +132,56 @@ func replaceNamespace(definition, namespace string) []byte {
 	return []byte(updated)
 }
 
-// DeleteServiceAccount will delete the service account
+// DeleteServiceAccount will delete the service account and cluster role
+// binding that Stratos created. Both are addressed by their fixed names in the
+// dashboard namespace, and the binding is removed only when it still points at
+// that account.
 func DeleteServiceAccount(p api.PortalProxy, endpointGUID, userGUID string) error {
 	slog.Debug("deleting the Kubernetes dashboard service account", "endpoint", endpointGUID, "user", userGUID)
 
-	svcAccount, err := getKubeDashboardServiceAccount(p, endpointGUID, userGUID, stratosServiceAccountSelector)
+	namespace := dashboardNamespace(p.Env())
+	svcAccount, err := getKubeDashboardServiceAccount(p, endpointGUID, userGUID, namespace, stratosServiceAccountSelector)
 	if err != nil {
 		return err
 	}
+	if svcAccount.Name != dashboardUserName || svcAccount.Namespace != namespace {
+		return errors.New("Unexpected service account found for the Kubernetes dashboard - not deleting it")
+	}
 
 	msg := ""
-	target := fmt.Sprintf("api/v1/namespaces/%s/serviceaccounts/%s", svcAccount.Namespace, svcAccount.Name)
+	target := fmt.Sprintf("api/v1/namespaces/%s/serviceaccounts/%s", namespace, dashboardUserName)
 	response, err := p.DoProxySingleRequest(endpointGUID, userGUID, "DELETE", target, nil, nil)
 	msg = addErrorMessage(msg, "Unable to delete Service Account", response, err)
 
-	target = fmt.Sprintf("apis/rbac.authorization.k8s.io/v1/clusterrolebindings/%s", svcAccount.Name)
-	response, err = p.DoProxySingleRequest(endpointGUID, userGUID, "DELETE", target, nil, nil)
-	msg = addErrorMessage(msg, "Unable to delete Cluster Role Binding", response, err)
+	target = fmt.Sprintf("apis/rbac.authorization.k8s.io/v1/clusterrolebindings/%s", dashboardUserName)
+	response, err = p.DoProxySingleRequest(endpointGUID, userGUID, "GET", target, nil, nil)
+	if err == nil && response.StatusCode == 200 && bindingTargetsDashboardUser(response.Response, namespace) {
+		response, err = p.DoProxySingleRequest(endpointGUID, userGUID, "DELETE", target, nil, nil)
+		msg = addErrorMessage(msg, "Unable to delete Cluster Role Binding", response, err)
+	} else if err != nil || (response.StatusCode != 200 && response.StatusCode != 404) {
+		msg = addErrorMessage(msg, "Unable to read Cluster Role Binding", response, err)
+	}
 
 	if len(msg) > 0 {
 		return errors.New(msg)
 	}
 
 	return nil
+}
+
+// bindingTargetsDashboardUser reports whether a cluster role binding names
+// the Stratos dashboard service account in the given namespace.
+func bindingTargetsDashboardUser(data []byte, namespace string) bool {
+	var crb rbacv1.ClusterRoleBinding
+	if err := json.Unmarshal(data, &crb); err != nil {
+		return false
+	}
+	for _, s := range crb.Subjects {
+		if s.Kind == "ServiceAccount" && s.Name == dashboardUserName && s.Namespace == namespace {
+			return true
+		}
+	}
+	return false
 }
 
 func addErrorMessage(msg, prefix string, response *api.CNSIRequest, err error) string {
@@ -251,10 +309,22 @@ func DeleteDashboard(p api.PortalProxy, endpointGUID, userGUID string) error {
 	_ = DeleteServiceAccount(p, endpointGUID, userGUID)
 
 	// Delete the namespace 'kubernetes-dashboard'
-	target := "api/v1/namespaces/kubernetes-dashboard?propagationPolicy=Background"
-	_, err = p.DoProxySingleRequest(endpointGUID, userGUID, "DELETE", target, nil, nil)
-	if err != nil {
-		return err
+	// Only the namespace Stratos installs into is ever deleted.
+	if dashboardNamespace(p.Env()) == defaultDashboardNamespace {
+		target := "api/v1/namespaces/kubernetes-dashboard?propagationPolicy=Background"
+		_, err = p.DoProxySingleRequest(endpointGUID, userGUID, "DELETE", target, nil, nil)
+		if err != nil {
+			return err
+		}
+	}
+
+	// The namespace delete leaves the cluster-wide role and binding the
+	// install made. Delete only the ones Stratos labelled when it installed
+	// them: one that already existed was kept by the install and is not ours.
+	// Best effort, like the deletes above.
+	for _, kind := range []string{"clusterrolebindings", "clusterroles"} {
+		target := fmt.Sprintf("apis/rbac.authorization.k8s.io/v1/%s?labelSelector=%s", kind, stratosInstalledSelector)
+		_, _ = p.DoProxySingleRequest(endpointGUID, userGUID, "DELETE", target, nil, nil)
 	}
 
 	return nil
