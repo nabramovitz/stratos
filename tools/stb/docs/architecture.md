@@ -300,7 +300,8 @@ signal updates → effect re-renders / posts `STB_*` messages to the iframe shim
 
 ## Export bundle
 
-The export action produces a zip:
+The export action produces a zip. It covers the page on screen and every other
+page with edits; a page that was only viewed adds nothing:
 
 ```
 my-theme.zip

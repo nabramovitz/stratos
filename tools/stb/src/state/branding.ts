@@ -65,6 +65,22 @@ export function loadBrandingModel(scene: string): Promise<void> {
   return load.done;
 }
 
+/**
+ * The models an export covers: every page left with edits, then the current
+ * page, last so that its values win. Nodes are compared one by one because the
+ * CSS emitter sorts them in place, and a new order is not an edit.
+ */
+export function exportModels(): BrandingModel[] {
+  const models: BrandingModel[] = [];
+  for (const [scene, { model, pristine }] of leftScenes) {
+    if (scene === modelScene) continue;
+    const original = new Map(pristine?.nodes.map((n) => [n.snapshotId, JSON.stringify(n)]));
+    if (model.nodes.some((n) => JSON.stringify(n) !== original.get(n.snapshotId))) models.push(model);
+  }
+  if (brandingModel.value) models.push(brandingModel.value);
+  return models;
+}
+
 /** Discard every edit on one element — facets, dark bundle, scoped block,
  *  visibility — restoring the node exactly as the generated model shipped it.
  *  Returns the restored node so callers can re-project its tokens. */

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { brandingModel, nodeFor, setNodeFacets, setNodeFacetsDark, setNodeVisibility, setNodeScopedBlock, loadBrandingModel, resetNode } from '@/state/branding';
+import { brandingModel, nodeFor, setNodeFacets, setNodeFacetsDark, setNodeVisibility, setNodeScopedBlock, loadBrandingModel, resetNode, exportModels } from '@/state/branding';
 import type { BrandingModel } from '@/metadata/types';
 
 const model: BrandingModel = {
@@ -155,6 +155,21 @@ describe('loadBrandingModel keeps edits', () => {
     expect(brandingModel.value?.scene).toBe('keep-a');
     expect(nodeFor(node)?.scopedBlock).toBe('color: red');
     expect(resetNode(node)?.scopedBlock).toBeUndefined();
+  });
+
+  it('exports every page with edits, the current page last, and no page that was only viewed', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => response(sceneOf(url))));
+    const ours = () => exportModels().map((m) => m.scene).filter((s) => s.startsWith('export-'));
+    await loadBrandingModel('export-edited');
+    setNodeScopedBlock(node, 'color: red');
+    await loadBrandingModel('export-viewed');
+    // the CSS emitter sorts nodes in place: a new order is not an edit
+    brandingModel.value!.nodes.reverse();
+    await loadBrandingModel('export-current');
+    expect(ours()).toEqual(['export-edited', 'export-current']);
+
+    await loadBrandingModel('export-edited');
+    expect(ours()).toEqual(['export-edited']);
   });
 
   it('keeps the scene asked for last when an earlier load finishes later', async () => {

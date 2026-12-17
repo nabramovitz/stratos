@@ -41,7 +41,7 @@ is for development only; production builds include a real captured pack.
 
 ## Export
 
-Export action produces a zip:
+Export action produces a zip. It covers the page on screen and every other page with edits:
 
 ```
 my-theme.zip

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { exportInputs } from '@/ui/export-dialog';
+import { combinePages, exportInputs } from '@/ui/export-dialog';
 import type { BrandingModel } from '@/metadata/types';
 
 const model: BrandingModel = { scene: 'login', nodes: [
@@ -34,5 +34,27 @@ describe('exportInputs', () => {
     const out = exportInputs(m, routing, new Map(), new Map(), []);
     expect(out.root.get('--color-brand-500')).toMatch(/^#[0-9a-f]{6}$/); // token-first still wins
     expect(out.scopedCss).toContain('[stb-snapshot-id="auth.login.sign-in"]'); // block also exported
+  });
+});
+
+describe('combinePages', () => {
+  const list: BrandingModel = { scene: 'app-list', nodes: [
+    { snapshotId: 'cf.applications.page', role: 'region', name: 'A', description: 'page', facets: {},
+      scopedBlock: 'color: red' },
+  ] };
+
+  it('puts the edits of every page in one export', () => {
+    const { model: all, routing: routes } = combinePages([
+      { model, routing }, { model: list, routing: { elements: {} } },
+    ]);
+    const out = exportInputs(all, routes, new Map(), new Map(), []);
+    expect(out.companyConfig).toMatchObject({ login: { title: 'Hi' } });
+    expect(out.root.get('--color-brand-500')).toMatch(/^#[0-9a-f]{6}$/);
+    expect(out.scopedCss).toContain('[stb-snapshot-id="cf.applications.page"]');
+    expect(out.scopedCss).toContain('[stb-snapshot-id="auth.login.sign-in"]');
+  });
+
+  it('gives no model when there is no page', () => {
+    expect(combinePages([]).model).toBeNull();
   });
 });

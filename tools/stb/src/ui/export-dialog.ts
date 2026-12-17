@@ -7,8 +7,7 @@ import { brandingAssets, brandingAssetInputs } from '@/state/branding-assets';
 import { project, type RoutingMap } from '@/projection/projector';
 import { emitScopedBlocks } from '@/parse/css-emitter';
 import type { BrandingModel } from '@/metadata/types';
-import { brandingModel } from '@/state/branding';
-import { activeSceneId } from '@/state/scene';
+import { exportModels } from '@/state/branding';
 
 export function exportInputs(
   model: BrandingModel | null,
@@ -36,6 +35,27 @@ export function exportInputs(
     ...(companyConfig !== undefined ? { companyConfig } : {}),
     ...(scopedCss ? { scopedCss } : {}),
   };
+}
+
+/** One model and one routing map for all pages: element ids are unique across pages. */
+export function combinePages(
+  pages: { model: BrandingModel; routing: RoutingMap }[],
+): { model: BrandingModel | null; routing: RoutingMap } {
+  return {
+    model: pages.length ? { scene: 'export', nodes: pages.flatMap((p) => p.model.nodes) } : null,
+    routing: {
+      containers: Object.assign({}, ...pages.map((p) => p.routing.containers)),
+      elements: Object.assign({}, ...pages.map((p) => p.routing.elements)),
+    },
+  };
+}
+
+async function loadRouting(scene: string): Promise<RoutingMap> {
+  try {
+    const res = await fetch(`/snapshots/v1/${scene}/routing.json`);
+    if (res.ok) return await res.json();
+  } catch { /* no routing → this page adds CSS only, no company-config */ }
+  return { elements: {} };
 }
 
 export function openExportDialog(): void {
@@ -80,14 +100,12 @@ export function openExportDialog(): void {
       })),
       ...brandingAssetInputs(brandingAssets.value),
     ];
-    let routing: RoutingMap = { elements: {} };
-    try {
-      const res = await fetch(`/snapshots/v1/${activeSceneId.value}/routing.json`);
-      if (res.ok) routing = await res.json();
-    } catch { /* no routing → export tokens/assets only, no company-config */ }
+    const { model, routing } = combinePages(await Promise.all(
+      exportModels().map(async (m) => ({ model: m, routing: await loadRouting(m.scene) })),
+    ));
     const bundle = buildBundle({
       name, id, description: '',
-      ...exportInputs(brandingModel.value, routing, rootValues.value, darkValues.value, assetInputs),
+      ...exportInputs(model, routing, rootValues.value, darkValues.value, assetInputs),
     });
     const zip = await bundleToZip(bundle);
     triggerDownload(zip, `${id}.zip`);
