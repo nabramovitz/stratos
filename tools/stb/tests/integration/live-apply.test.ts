@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { setRootValue, resetTokens } from '@/state/tokens';
 import { activeSceneId } from '@/state/scene';
 import { brandingModel } from '@/state/branding';
@@ -12,6 +12,25 @@ function signInModel(scopedBlock: string): BrandingModel {
   ] };
 }
 
+/**
+ * Mounts a pane and waits for both halves of its start: the iframe's READY and
+ * the scene's own branding model, which mount() loads without awaiting. A test
+ * that sets brandingModel before that load lands has its model overwritten.
+ */
+async function mountReadyPane(): Promise<HTMLIFrameElement> {
+  const host = document.getElementById('host')!;
+  const ready = new Promise<void>((resolve) => {
+    function listen(e: MessageEvent) {
+      if (e.data?.type === 'STB_PREVIEW_READY') { window.removeEventListener('message', listen); resolve(); }
+    }
+    window.addEventListener('message', listen);
+  });
+  createPreviewPane().mount(host);
+  await ready;
+  await vi.waitFor(() => expect(brandingModel.value).not.toBeNull(), { timeout: 5000 });
+  return host.querySelector('iframe')!;
+}
+
 describe('live-apply pipeline', () => {
   beforeEach(() => {
     resetTokens();
@@ -21,20 +40,7 @@ describe('live-apply pipeline', () => {
   });
 
   it('updates iframe CSS var when signal changes', async () => {
-    const host = document.getElementById('host')!;
-    const pane = createPreviewPane();
-    pane.mount(host);
-
-    const iframe = host.querySelector('iframe')!;
-    await new Promise<void>((resolve) => {
-      function listen(e: MessageEvent) {
-        if (e.data?.type === 'STB_PREVIEW_READY') {
-          window.removeEventListener('message', listen);
-          resolve();
-        }
-      }
-      window.addEventListener('message', listen);
-    });
+    const iframe = await mountReadyPane();
 
     setRootValue('--color-brand-500', '#ff0000');
 
@@ -46,16 +52,7 @@ describe('live-apply pipeline', () => {
   });
 
   it('injects a late scoped-block style that applies, upserting on change', async () => {
-    const host = document.getElementById('host')!;
-    const pane = createPreviewPane();
-    pane.mount(host);
-    const iframe = host.querySelector('iframe')!;
-    await new Promise<void>((resolve) => {
-      function listen(e: MessageEvent) {
-        if (e.data?.type === 'STB_PREVIEW_READY') { window.removeEventListener('message', listen); resolve(); }
-      }
-      window.addEventListener('message', listen);
-    });
+    const iframe = await mountReadyPane();
 
     brandingModel.value = signInModel('color: rgb(0, 255, 0)');
     await new Promise((r) => setTimeout(r, 100));
@@ -75,16 +72,7 @@ describe('live-apply pipeline', () => {
   });
 
   it('applies a facet literal edit to the preview live', async () => {
-    const host = document.getElementById('host')!;
-    const pane = createPreviewPane();
-    pane.mount(host);
-    const iframe = host.querySelector('iframe')!;
-    await new Promise<void>((resolve) => {
-      function listen(e: MessageEvent) {
-        if (e.data?.type === 'STB_PREVIEW_READY') { window.removeEventListener('message', listen); resolve(); }
-      }
-      window.addEventListener('message', listen);
-    });
+    const iframe = await mountReadyPane();
 
     // Set a model with a facet literal (no scopedBlock); emitScopedBlocks should
     // emit the font-size rule from facetDeclarations, not scopedBlock.
