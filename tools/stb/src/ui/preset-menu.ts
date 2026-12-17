@@ -26,7 +26,7 @@ export function mountPresetMenu(host: HTMLElement, opts: PresetMenuOptions = {})
     `;
 
     host.querySelector<HTMLSelectElement>('#stb-preset-select')!.addEventListener('change', async (e) => {
-      if (!confirm('Replace current edits with the selected preset?')) {
+      if (!confirm('Replace the current token values with the selected preset? Edits to elements are kept.')) {
         render();
         return;
       }
