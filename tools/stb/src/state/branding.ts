@@ -65,20 +65,77 @@ export function loadBrandingModel(scene: string): Promise<void> {
   return load.done;
 }
 
+type ElementEdit = Pick<ElementNode, 'facets' | 'facetsDark' | 'visibility' | 'scopedBlock'>;
+/** Scene → element → the fields an edit can change. */
+export type ElementEdits = Record<string, Record<string, ElementEdit>>;
+
+// Saved edits with no place in this build's snapshots: the element or the page
+// is gone, or its model did not load. Saved again as they are, never dropped.
+const unplaced: ElementEdits = {};
+
+// Nodes are compared one by one: the CSS emitter sorts them in place, and a new
+// order is not an edit.
+function editsOf(model: BrandingModel, pristine: BrandingModel | null): Record<string, ElementEdit> {
+  const original = new Map(pristine?.nodes.map((n) => [n.snapshotId, JSON.stringify(n)]));
+  return Object.fromEntries(model.nodes
+    .filter((n) => JSON.stringify(n) !== original.get(n.snapshotId))
+    .map(({ snapshotId, facets, facetsDark, visibility, scopedBlock }) => [snapshotId, {
+      facets,
+      ...(facetsDark !== undefined ? { facetsDark } : {}),
+      ...(visibility !== undefined ? { visibility } : {}),
+      ...(scopedBlock !== undefined ? { scopedBlock } : {}),
+    }]));
+}
+
+/** The scenes not on screen that have edits. */
+function editedLeftScenes(): { scene: string; model: BrandingModel; edits: Record<string, ElementEdit> }[] {
+  return [...leftScenes]
+    .filter(([scene]) => scene !== modelScene)
+    .map(([scene, { model, pristine }]) => ({ scene, model, edits: editsOf(model, pristine) }))
+    .filter(({ edits }) => Object.keys(edits).length > 0);
+}
+
 /**
  * The models an export covers: every page left with edits, then the current
- * page, last so that its values win. Nodes are compared one by one because the
- * CSS emitter sorts them in place, and a new order is not an edit.
+ * page, last so that its values win.
  */
 export function exportModels(): BrandingModel[] {
-  const models: BrandingModel[] = [];
-  for (const [scene, { model, pristine }] of leftScenes) {
-    if (scene === modelScene) continue;
-    const original = new Map(pristine?.nodes.map((n) => [n.snapshotId, JSON.stringify(n)]));
-    if (model.nodes.some((n) => JSON.stringify(n) !== original.get(n.snapshotId))) models.push(model);
-  }
+  const models = editedLeftScenes().map(({ model }) => model);
   if (brandingModel.value) models.push(brandingModel.value);
   return models;
+}
+
+/** Every edit, for the saved session. */
+export function elementEdits(): ElementEdits {
+  const all: ElementEdits = { ...unplaced };
+  const scenes = editedLeftScenes();
+  const model = brandingModel.value;
+  if (model) scenes.push({ scene: modelScene, model, edits: editsOf(model, pristineModel) });
+  for (const { scene, edits } of scenes) {
+    if (Object.keys(edits).length > 0) all[scene] = { ...all[scene], ...edits };
+  }
+  return all;
+}
+
+/**
+ * Put saved edits back on the original models, as scenes left with edits. Call
+ * before the first pane loads a scene.
+ */
+export async function restoreElementEdits(saved: ElementEdits): Promise<void> {
+  await Promise.all(Object.entries(saved).map(async ([scene, edits]) => {
+    const pristine = await fetchBrandingModel(scene);
+    const rest = { ...edits };
+    if (pristine) {
+      const model = structuredClone(pristine);
+      model.nodes = model.nodes.map((n) => {
+        const edit = rest[n.snapshotId];
+        delete rest[n.snapshotId];
+        return edit ? { ...n, ...edit } : n;
+      });
+      leftScenes.set(scene, { model, pristine });
+    }
+    if (Object.keys(rest).length > 0) unplaced[scene] = rest;
+  }));
 }
 
 /** Discard every edit on one element — facets, dark bundle, scoped block,

@@ -46,7 +46,7 @@ async function main() {
     </div>
   `;
 
-  const restored = restoreSession();
+  const restored = await restoreSession();
   if (!restored) await loadBuiltInPreset('stratos-default');
   startAutoSave();
 
