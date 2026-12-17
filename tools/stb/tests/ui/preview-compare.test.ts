@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createPreviewPane, mountCompareToggle } from '@/ui/preview-pane';
 import { previewDark, compareMode, activeSceneId } from '@/state/scene';
-import { brandingModel } from '@/state/branding';
+import { brandingModel, nodeFor, setNodeScopedBlock } from '@/state/branding';
 import { openLeverEditor } from '@/ui/lever-editor';
 import type { BrandingModel } from '@/metadata/types';
 
@@ -117,6 +117,26 @@ describe('per-pane message scoping (two live panes)', () => {
     dispatchFrom(b.iframe, { type: 'STB_ELEMENT_SELECTED', selector: 's', tokens: [], snapshotId: 'y' });
     expect(selectedB).toHaveBeenCalledTimes(1);
     expect(selectedA).toHaveBeenCalledTimes(1); // unchanged
+  });
+});
+
+describe('branding edits and panes', () => {
+  it('a second pane keeps the edits, and an edit does not reload the previews', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () =>
+      new Response(JSON.stringify(bgModel), { headers: { 'content-type': 'application/json' } })));
+    const a = mountPane(document.getElementById('p1')!);
+    await vi.waitFor(() => expect(brandingModel.value).not.toBeNull());
+    setNodeScopedBlock('a.hero', 'color: red');
+
+    const b = mountPane(document.getElementById('p2')!, { mode: 'dark' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(nodeFor('a.hero')?.scopedBlock).toBe('color: red');
+
+    const srcA = vi.spyOn(a.iframe, 'src', 'set');
+    const srcB = vi.spyOn(b.iframe, 'src', 'set');
+    setNodeScopedBlock('a.hero', 'color: blue');
+    expect(srcA).not.toHaveBeenCalled();
+    expect(srcB).not.toHaveBeenCalled();
   });
 });
 

@@ -121,3 +121,54 @@ describe('loadBrandingModel', () => {
     expect(brandingModel.value).toBeNull();
   });
 });
+
+describe('loadBrandingModel keeps edits', () => {
+  const node = 'auth.login.title';
+  const response = (scene: string) =>
+    new Response(JSON.stringify({ ...model, scene }), { headers: { 'content-type': 'application/json' } });
+  const sceneOf = (url: string) => url.split('/').at(-2)!;
+
+  beforeEach(() => { brandingModel.value = null; });
+  afterEach(() => { vi.unstubAllGlobals(); brandingModel.value = null; });
+
+  it('does not reload the scene that is already loaded', async () => {
+    const fetchMock = vi.fn(async (url: string) => response(sceneOf(url)));
+    vi.stubGlobal('fetch', fetchMock);
+    await loadBrandingModel('keep-same');
+    setNodeScopedBlock(node, 'color: red');
+
+    await loadBrandingModel('keep-same');
+    expect(nodeFor(node)?.scopedBlock).toBe('color: red');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('brings a scene back with its edits, and reset still restores the original', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => response(sceneOf(url))));
+    await loadBrandingModel('keep-a');
+    setNodeScopedBlock(node, 'color: red');
+
+    await loadBrandingModel('keep-b');
+    expect(brandingModel.value?.scene).toBe('keep-b');
+    expect(nodeFor(node)?.scopedBlock).toBeUndefined();
+
+    await loadBrandingModel('keep-a');
+    expect(brandingModel.value?.scene).toBe('keep-a');
+    expect(nodeFor(node)?.scopedBlock).toBe('color: red');
+    expect(resetNode(node)?.scopedBlock).toBeUndefined();
+  });
+
+  it('keeps the scene asked for last when an earlier load finishes later', async () => {
+    const finish: Record<string, () => void> = {};
+    vi.stubGlobal('fetch', vi.fn((url: string) => new Promise<Response>((resolve) => {
+      const scene = sceneOf(url);
+      finish[scene] = () => resolve(response(scene));
+    })));
+    const slow = loadBrandingModel('keep-slow');
+    const fast = loadBrandingModel('keep-fast');
+    finish['keep-fast']!();
+    await fast;
+    finish['keep-slow']!();
+    await slow;
+    expect(brandingModel.value?.scene).toBe('keep-fast');
+  });
+});

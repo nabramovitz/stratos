@@ -8,25 +8,61 @@ export const brandingModel = signal<BrandingModel | null>(null);
 // edits can never touch it.
 let pristineModel: BrandingModel | null = null;
 
-export async function loadBrandingModel(scene: string): Promise<void> {
+// The scene whose model is in brandingModel, the scenes left earlier (with their
+// edits), and the load in flight, if any.
+let modelScene = '';
+const leftScenes = new Map<string, { model: BrandingModel; pristine: BrandingModel | null }>();
+let pending: { scene: string; done: Promise<void> } | null = null;
+
+function showModel(scene: string, model: BrandingModel | null, pristine: BrandingModel | null): void {
+  const current = brandingModel.peek();
+  if (current && modelScene !== scene) leftScenes.set(modelScene, { model: current, pristine: pristineModel });
+  pending = null;
+  modelScene = scene;
+  pristineModel = pristine;
+  brandingModel.value = model;
+}
+
+async function fetchBrandingModel(scene: string): Promise<BrandingModel | null> {
   // A scene may ship no branding-model.json; the dev server then answers with a
   // 404 page or the SPA HTML fallback. Guard so a missing/non-JSON model clears
   // the signal instead of throwing and leaving the previous scene's model loaded.
   try {
     const res = await fetch(`/snapshots/v1/${scene}/branding-model.json`);
     const contentType = res.headers.get('content-type') ?? '';
-    if (!res.ok || !contentType.includes('json')) {
-      brandingModel.value = null;
-      pristineModel = null;
-      return;
-    }
-    const model = (await res.json()) as BrandingModel;
-    pristineModel = structuredClone(model);
-    brandingModel.value = model;
+    if (!res.ok || !contentType.includes('json')) return null;
+    return (await res.json()) as BrandingModel;
   } catch {
-    brandingModel.value = null;
-    pristineModel = null;
+    return null;
   }
+}
+
+/**
+ * Make `scene`'s model the current one. Every pane and the navigator call this,
+ * so it must never drop edits: a scene already loaded stays as it is, and one
+ * visited before comes back with its edits. The last scene asked for wins.
+ * Panes call it inside an effect, hence peek(): reading .value here would make
+ * every edit reload the preview.
+ */
+export function loadBrandingModel(scene: string): Promise<void> {
+  if (pending?.scene === scene) return pending.done;
+  if (modelScene === scene && brandingModel.peek()) {
+    pending = null;
+    return Promise.resolve();
+  }
+  const left = leftScenes.get(scene);
+  if (left) {
+    showModel(scene, left.model, left.pristine);
+    return Promise.resolve();
+  }
+  const load = {
+    scene,
+    done: fetchBrandingModel(scene).then((model) => {
+      if (pending === load) showModel(scene, model, model && structuredClone(model));
+    }),
+  };
+  pending = load;
+  return load.done;
 }
 
 /** Discard every edit on one element — facets, dark bundle, scoped block,
