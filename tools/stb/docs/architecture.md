@@ -254,7 +254,7 @@ re-render DOM or postMessage the iframe.
 | `brandingModel` | `state/branding.ts` | the **active scene's** model; drives the editor/tree/preview. Switches with `activeSceneId`; a scene visited before comes back with its edits |
 | `globalModel` | `state/global-branding.ts` | **all scenes merged** (`mergeScenes`) + scene names; drives the column navigator across scenes |
 | `rootValues`, `darkValues` | `state/tokens.ts` | the `:root` / `.dark-theme` token maps |
-| asset/preset/persistence | `state/*.ts` | uploaded images, saved presets, autosave/restore. Token values and element edits are saved in `localStorage`, element images in IndexedDB |
+| asset/preset/persistence | `state/*.ts` | uploaded images, saved presets, autosave/restore. Token values and element edits are saved in `localStorage`, uploaded images in IndexedDB |
 
 Flow: editor change → pure setter (`setNodeValue`, `setRootValue`, …) →
 signal updates → effect re-renders / posts `STB_*` messages to the iframe shim.

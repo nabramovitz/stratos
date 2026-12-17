@@ -1,6 +1,6 @@
 import type { BrandingAsset } from '@/state/branding-assets';
 
-// Uploaded element images, kept across reloads. IndexedDB rather than
+// Uploaded images, kept across reloads. IndexedDB rather than
 // localStorage: images soon pass its 5 MB limit. The bytes are stored, not the
 // Blob, because WebKit refuses Blobs in private windows.
 const STORE = 'images';
@@ -27,6 +27,10 @@ async function imageStore(): Promise<IDBObjectStore> {
 export async function saveImage(ref: string, { blob, filename }: BrandingAsset): Promise<void> {
   const image: StoredImage = { filename, type: blob.type, data: await blob.arrayBuffer() };
   await result((await imageStore()).put(image, ref));
+}
+
+export async function deleteImage(ref: string): Promise<void> {
+  await result((await imageStore()).delete(ref));
 }
 
 /** The stored images still in use; the others are deleted, so they cannot pile up. */
