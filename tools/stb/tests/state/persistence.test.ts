@@ -99,6 +99,22 @@ describe('element edits across a reload', () => {
     expect(savedEdits()).toEqual(elements);
   });
 
+  it('clearSession forgets the edits and the tokens, and keeps the saved presets', async () => {
+    const before = await reload();
+    before.session.startAutoSave();
+    await before.branding.loadBrandingModel('login');
+    before.branding.setNodeScopedBlock('a.button', 'color: red');
+    localStorage.setItem('stb.saved-presets.v1', '[]');
+    vi.spyOn(console, 'warn').mockImplementation(() => {}); // jsdom has no IndexedDB
+    await before.session.clearSession();
+
+    const { session, branding } = await reload();
+    expect(await session.restoreSession()).toBe(false);
+    await branding.loadBrandingModel('login');
+    expect(branding.nodeFor('a.button')?.scopedBlock).toBeUndefined();
+    expect(localStorage.getItem('stb.saved-presets.v1')).toBe('[]');
+  });
+
   it('restores a session saved before element edits were kept', async () => {
     localStorage.setItem('stb.session.v1', JSON.stringify({ root: [['--x', '#000']], dark: [] }));
     const { session } = await reload();

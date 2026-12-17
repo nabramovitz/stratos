@@ -37,10 +37,10 @@ export async function restoreImages(inUse: (ref: string) => boolean): Promise<Ma
     result(store.getAll()) as Promise<StoredImage[]>,
   ]);
   const images = new Map<string, BrandingAsset>();
-  refs.forEach((ref, i) => {
+  await Promise.all(refs.map(async (ref, i) => {
     const { filename, type, data } = stored[i]!;
     if (inUse(ref)) images.set(ref, { filename, blob: new Blob([data], { type }) });
-    else store.delete(ref);
-  });
+    else await result(store.delete(ref));
+  }));
   return images;
 }

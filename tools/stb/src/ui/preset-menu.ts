@@ -1,6 +1,12 @@
 import { listSavedPresets, loadBuiltInPreset, loadSavedPreset, savePreset } from '@/state/presets';
 
-export interface PresetMenuOptions { onPresetChange?: () => void; }
+export interface PresetMenuOptions { onPresetChange?: () => void; onResetAll?: () => void; }
+
+const RESET_ALL_QUESTION = `Reset all edits?
+
+This clears every element edit, the uploaded images, the logo and the favicon, and returns the tokens to the Stratos default. It cannot be undone.
+
+Saved presets are kept.`;
 
 export function mountPresetMenu(host: HTMLElement, opts: PresetMenuOptions = {}): void {
   host.classList.add('stb-preset-menu');
@@ -16,6 +22,7 @@ export function mountPresetMenu(host: HTMLElement, opts: PresetMenuOptions = {})
         </select>
       </label>
       <button id="stb-save-as">Save as…</button>
+      <button id="stb-reset-all">Reset all edits…</button>
     `;
 
     host.querySelector<HTMLSelectElement>('#stb-preset-select')!.addEventListener('change', async (e) => {
@@ -28,6 +35,10 @@ export function mountPresetMenu(host: HTMLElement, opts: PresetMenuOptions = {})
       if (kind === 'builtin') await loadBuiltInPreset(id);
       else loadSavedPreset(id);
       opts.onPresetChange?.();
+    });
+
+    host.querySelector('#stb-reset-all')!.addEventListener('click', () => {
+      if (confirm(RESET_ALL_QUESTION)) opts.onResetAll?.();
     });
 
     host.querySelector('#stb-save-as')!.addEventListener('click', () => {

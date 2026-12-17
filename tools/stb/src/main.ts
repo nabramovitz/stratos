@@ -24,7 +24,7 @@ import { deriveDarkOklch } from '@/color/derive-dark';
 import type { Oklch } from '@/color/oklch';
 import { effect } from '@preact/signals-core';
 import { loadBuiltInPreset } from '@/state/presets';
-import { restoreSession, startAutoSave } from '@/state/persistence';
+import { clearSession, restoreSession, startAutoSave } from '@/state/persistence';
 
 interface ColorFormatState { value: 'hex' | 'rgb' | 'oklch'; }
 const colorFormat: ColorFormatState = { value: 'hex' };
@@ -59,7 +59,9 @@ async function main() {
   const presetsHost = document.createElement('div');
   presetsHost.className = 'stb-presets-host';
   actionsHost.appendChild(presetsHost);
-  mountPresetMenu(presetsHost);
+  mountPresetMenu(presetsHost, {
+    onResetAll: () => { void clearSession().then(() => location.reload()); },
+  });
 
   const exportBtn = document.createElement('button');
   exportBtn.id = 'stb-export-btn';

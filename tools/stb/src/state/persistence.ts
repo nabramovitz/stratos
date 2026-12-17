@@ -48,6 +48,16 @@ async function restoreEditImages(edits: string): Promise<void> {
   }
 }
 
+/** Forget every edit; the saved presets stay. Reload right after: the edits are still in memory. */
+export async function clearSession(): Promise<void> {
+  try {
+    await restoreImages(() => false); // none in use: deletes them all
+  } catch (e) {
+    console.warn('The uploaded images could not be deleted', e);
+  }
+  localStorage.removeItem(KEY);
+}
+
 export function startAutoSave(): void {
   effect(saveSession);
 
