@@ -17,6 +17,7 @@ export {
   endpointNameCompare,
   NO_SEPARATOR_PATTERN_THRESHOLD,
 } from './shared/utils/natural-sort';
+export { lowestFirst } from './shared/utils/version-sort';
 export type { NaturalSortContext } from './shared/utils/natural-sort';
 export { textFilterMatches } from './shared/utils/text-filter';
 export { GlobalEventService, endpointEventKey } from './shared/global-events.service';
@@ -155,7 +156,10 @@ export { EntityFavoriteStarComponent } from './core/entity-favorite-star/entity-
 export { DotContentComponent } from './core/dot-content/dot-content.component';
 
 // List Components
-export { SignalListComponent, SignalListConfig, SignalListColumn, SignalListDropdown, SignalListDropdownOption, SignalListToggle, SignalListViewMode, SignalListSort, SignalListPillColor, SignalListCompoundSegment, SignalListFavoriteBinding, SignalListRowAction, SignalListHeaderAction, SignalListBulkAction, SignalListCheckboxBinding, SignalListRadioBinding, SignalListGaugeBinding } from './shared/components/signal-list/signal-list.component';
+export { SignalListComponent, SignalListConfig, SignalListColumn, SignalListDropdown, SignalListDropdownOption, SignalListToggle, SignalListViewMode, SignalListSort, SignalListSortLevel, SignalListTotals, SignalListPillColor, SignalListCompoundSegment, SignalListFavoriteBinding, SignalListRowAction, SignalListHeaderAction, SignalListBulkAction, SignalListCheckboxBinding, SignalListRadioBinding, SignalListGaugeBinding } from './shared/components/signal-list/signal-list.component';
+export { SignalListSortChoice, SignalListSortChoices, SignalListSortKind, SignalListSortUi, sortSignalListRows } from './shared/components/signal-list/signal-list-sort';
+export { SignalListColumnLayout, SignalListColumnState } from './shared/components/signal-list/signal-list-columns';
+export { closeOnLeave } from './shared/components/signal-list/popup-close';
 export { SignalListCellTemplateDirective } from './shared/components/signal-list/signal-list-cell-template.directive';
 export { ListStateStore, ListStateDefaults, BoundListState, ModeIndexedTuple } from './shared/components/signal-list/list-state-store.service';
 export { ListFilterStore, BoundListFilterState, ListFilterDefaults } from './shared/components/signal-list/list-filter-store.service';

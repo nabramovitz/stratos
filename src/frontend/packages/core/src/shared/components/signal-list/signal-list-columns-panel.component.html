@@ -1,0 +1,96 @@
+<button
+  #toggle
+  type="button"
+  data-test="columns-toggle"
+  [attr.aria-expanded]="open()"
+  [attr.aria-controls]="panelId"
+  (click)="toggleOpen()"
+  class="px-2 py-1 text-sm border border-content-border rounded bg-content-bg text-content-text hover:bg-content-secondary">{{ hiddenCount() ? 'Columns (' + hiddenCount() + ' hidden)' : 'Columns' }}</button>
+@if (open()) {
+  <!-- Placed against the toolbar, not the button, so it stays within the
+       list on a narrow screen wherever the button wraps to. -->
+  <div
+    #panel
+    [id]="panelId"
+    data-test="columns-panel"
+    role="group"
+    aria-label="Columns"
+    class="absolute right-4 top-full z-30 w-[min(30rem,calc(100%-2rem))] max-h-[70vh] overflow-auto p-3 border border-content-border rounded bg-content-bg text-sm text-content-text shadow-lg">
+    <p class="text-content-muted">Ticked columns show in the {{ isTable() ? 'table' : 'cards' }}. Drag a row to move it, or select it for buttons.</p>
+    @for (group of groups(); track group.name) {
+    @if (group.name) {
+      <h3 [id]="panelId + group.test" class="mt-2 font-semibold">{{ group.name }}</h3>
+    }
+    <ul [attr.data-test]="group.test" [attr.aria-labelledby]="group.name ? panelId + group.test : null" class="my-2">
+      @for (col of group.columns; track col.key; let first = $first, last = $last, i = $index) {
+        @let atStart = first || (i === 1 && group.columns[0].title);
+        <li
+          data-test="column-row"
+          [attr.data-row]="col.key"
+          [attr.data-key]="col.title ? null : col.key"
+          (pointerdown)="press($event, col)"
+          (focusin)="selected.set(col.key)"
+          [class.cursor-grab]="!col.title"
+          [class.bg-content-secondary]="selected() === col.key"
+          class="group flex flex-wrap items-center gap-1 py-0.5 border-t border-content-border select-none">
+          @if (col.title) {
+            <span class="w-6"></span>
+          } @else {
+            <span data-test="column-handle" aria-hidden="true" class="grid place-items-center w-6 min-h-6 text-content-muted touch-none">⠿</span>
+          }
+          <label class="flex flex-1 basis-20 sm:basis-32 items-center gap-2 min-h-6">
+            <input type="checkbox" data-test="column-show" [checked]="col.shown" [disabled]="mustShow(col)"
+              (change)="showChange.emit({ key: col.key, shown: !col.shown })">
+            <span>{{ col.header }}{{ col.title && !isTable() ? ' (card title)' : '' }}</span>
+          </label>
+          <!-- Faded, not removed: the keyboard and a screen reader still
+               reach them, and focus shows them. -->
+          <span
+            class="max-sm:order-last"
+            [class]="selected() === col.key ? '' : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto'">
+            @if (isTable() && col.shown) {
+              <button type="button" data-test="column-narrower" (click)="resizeColumn.emit({ key: col.key, by: -20 })"
+                [title]="'Make ' + col.header + ' narrower'" [attr.aria-label]="'Make ' + col.header + ' narrower'"
+                class="min-w-6 min-h-6 rounded hover:bg-content-border">−</button>
+              <button type="button" data-test="column-wider" (click)="resizeColumn.emit({ key: col.key, by: 20 })"
+                [title]="'Make ' + col.header + ' wider'" [attr.aria-label]="'Make ' + col.header + ' wider'"
+                class="min-w-6 min-h-6 rounded hover:bg-content-border">+</button>
+              <button type="button" data-test="column-fit" (click)="fitColumn.emit(col.key)" title="Fit to text"
+                class="min-w-6 min-h-6 px-1 rounded hover:bg-content-border">Fit<span class="sr-only"> {{ col.header }} to its text</span></button>
+            }
+            @if (!col.title) {
+              <button type="button" data-test="column-earlier" (click)="move(col.key, -1, atStart)" [attr.aria-disabled]="atStart || null"
+                [title]="'Move ' + col.header + ' earlier'" [attr.aria-label]="'Move ' + col.header + ' earlier'"
+                class="min-w-6 min-h-6 rounded hover:bg-content-border aria-disabled:opacity-40 aria-disabled:cursor-not-allowed">↑</button>
+              <button type="button" data-test="column-later" (click)="move(col.key, 1, last)" [attr.aria-disabled]="last || null"
+                [title]="'Move ' + col.header + ' later'" [attr.aria-label]="'Move ' + col.header + ' later'"
+                class="min-w-6 min-h-6 rounded hover:bg-content-border aria-disabled:opacity-40 aria-disabled:cursor-not-allowed">↓</button>
+            }
+          </span>
+          @if (isTable()) {
+            <button type="button" data-test="column-fix" (click)="fix(col)"
+              [attr.aria-pressed]="col.fixed" [attr.aria-label]="'Fix ' + col.header" [attr.aria-disabled]="fixOff(col) || null"
+              [attr.aria-describedby]="fixOff(col) ? panelId + '-note' : null"
+              class="min-w-14 min-h-6 px-2 border border-content-border rounded hover:bg-content-border aria-pressed:border-primary aria-pressed:bg-primary-50 dark:aria-pressed:bg-primary-900 aria-disabled:opacity-40 aria-disabled:cursor-not-allowed">{{ col.fixed ? 'Fixed' : 'Fix' }}</button>
+          }
+        </li>
+      } @empty {
+        <li class="text-content-muted">None</li>
+      }
+    </ul>
+    }
+    @if (fixNote(); as note) {
+      <p data-test="columns-note" [id]="panelId + '-note'" class="mb-2 text-content-muted">{{ note }}</p>
+    }
+    <div class="flex flex-wrap items-center gap-2 pt-2 border-t-2 border-content-border">
+      @if (otherView()) {
+        <label class="flex flex-1 items-center gap-2 min-h-6">
+          <input type="checkbox" data-test="columns-reset-both" [checked]="both()" (change)="both.set(!both())">
+          Also reset {{ isTable() ? 'cards' : 'table' }}
+        </label>
+      }
+      <button type="button" data-test="columns-reset" (click)="reset()"
+        class="ml-auto px-2 py-1 border border-content-border rounded bg-content-bg hover:bg-content-secondary">Reset {{ isTable() ? 'table' : 'card' }} columns</button>
+    </div>
+  </div>
+}

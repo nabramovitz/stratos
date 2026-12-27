@@ -5,9 +5,12 @@
 import type { Buildpack, CVE, Package, Severity } from './api';
 import type { Outcome } from './summary';
 
-/** The scanner's severity rank (findings.severityRank); anything else, UNKNOWN included, ranks lowest. */
 const RANK: Partial<Record<Severity, number>> = { CRITICAL: 5, HIGH: 4, MEDIUM: 3, LOW: 2, NEGLIGIBLE: 1 };
-const rank = (s: Severity) => RANK[s] ?? 0;
+
+/** The scanner's severity rank (findings.severityRank), worst highest; anything else, UNKNOWN included, ranks lowest. */
+export function severityRank(s: Severity): number {
+  return RANK[s] ?? 0;
+}
 
 /**
  * Merges vulnerabilities by vuln_id. The severity is the worst over the
@@ -19,11 +22,11 @@ export function mergeCVEs(o: Outcome<{ cves: CVE[] }>[]): CVE[] {
   const merged = mergeBy(
     answered(o, v => v.cves),
     c => c.vuln_id,
-    c => ({ ...c, engines: [...c.engines] }),
+    c => ({ ...c, engines: union(c.engines) }),
     (m, c) => {
       if (c.headline && !m.headline) {
         m.severity = c.severity;
-      } else if (c.headline === m.headline && rank(c.severity) > rank(m.severity)) {
+      } else if (c.headline === m.headline && severityRank(c.severity) > severityRank(m.severity)) {
         m.severity = c.severity;
       }
       m.headline ||= c.headline;
@@ -31,14 +34,11 @@ export function mergeCVEs(o: Outcome<{ cves: CVE[] }>[]): CVE[] {
       m.droplets += c.droplets;
       m.apps += c.apps;
       m.orgs += c.orgs;
-      m.engines = [...new Set([...m.engines, ...c.engines])];
+      m.engines = union(m.engines, c.engines);
     },
   );
-  for (const c of merged) {
-    c.engines.sort();
-  }
   return merged.sort(
-    (a, b) => Number(b.headline) - Number(a.headline) || rank(b.severity) - rank(a.severity) || byText(a.vuln_id, b.vuln_id),
+    (a, b) => Number(b.headline) - Number(a.headline) || severityRank(b.severity) - severityRank(a.severity) || byText(a.vuln_id, b.vuln_id),
   );
 }
 
@@ -51,13 +51,14 @@ export function mergePackages(o: Outcome<{ packages: Package[] }>[]): Package[] 
   const merged = mergeBy(
     answered(o, v => v.packages),
     p => JSON.stringify([p.name, p.installed]),
-    p => ({ ...p, by_severity: { ...p.by_severity } }),
+    p => ({ ...p, by_severity: { ...p.by_severity }, engines: union(p.engines) }),
     (m, p) => {
       m.droplets += p.droplets;
       m.apps += p.apps;
       m.also_reported += p.also_reported;
       m.vuln_ids = Math.max(m.vuln_ids, p.vuln_ids);
       addCounts(m.by_severity, p.by_severity);
+      m.engines = union(m.engines, p.engines);
     },
   );
   return merged.sort((a, b) => byText(a.name, b.name) || byText(a.installed, b.installed));
@@ -68,15 +69,30 @@ export function mergeBuildpacks(o: Outcome<{ buildpacks: Buildpack[] }>[]): Buil
   const merged = mergeBy(
     answered(o, v => v.buildpacks),
     b => JSON.stringify([b.name, b.version, b.stack]),
-    b => ({ ...b, by_severity: { ...b.by_severity } }),
+    b => ({ ...b, by_severity: { ...b.by_severity }, engines: union(b.engines) }),
     (m, b) => {
       m.droplets += b.droplets;
       m.apps += b.apps;
       m.also_reported += b.also_reported;
       addCounts(m.by_severity, b.by_severity);
+      m.engines = union(m.engines, b.engines);
     },
   );
   return merged.sort((a, b) => byText(a.name, b.name) || byText(a.version, b.version) || byText(a.stack, b.stack));
+}
+
+/** The sum over the rows of each count named. */
+export function sumCounts<K extends string>(rows: Record<NoInfer<K>, number>[], keys: readonly K[]): Record<K, number> {
+  return Object.fromEntries(keys.map(k => [k, rows.reduce((sum, row) => sum + row[k], 0)])) as Record<K, number>;
+}
+
+/** The severity counts of the rows, added up. */
+export function sumSeverities(rows: { by_severity: Record<string, number> }[]): Record<string, number> {
+  const sum: Record<string, number> = {};
+  for (const row of rows) {
+    addCounts(sum, row.by_severity);
+  }
+  return sum;
 }
 
 /** The items of the first answer from each CF. */
@@ -106,8 +122,13 @@ function mergeBy<T>(items: T[], key: (t: T) => string, copy: (t: T) => T, fold: 
   return [...by.values()];
 }
 
+/** The names in any of the lists, each once, in order. A scanner can leave a list out. */
+function union(...lists: (string[] | null | undefined)[]): string[] {
+  return [...new Set(lists.flatMap(list => list ?? []))].sort();
+}
+
 function addCounts(into: Record<string, number>, from: Record<string, number>): void {
-  for (const [k, n] of Object.entries(from)) {
+  for (const [k, n] of Object.entries(from ?? {})) {
     into[k] = (into[k] ?? 0) + n;
   }
 }
