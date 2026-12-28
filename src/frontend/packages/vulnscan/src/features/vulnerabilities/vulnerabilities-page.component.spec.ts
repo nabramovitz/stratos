@@ -92,16 +92,26 @@ function appCounts(name: string, by_severity: Record<string, number>, over: Part
 
 type Answer = (call: FakeCall) => unknown;
 
+/** The path of the coverage question, whose own path names the CF. */
+const COVERAGE = '/v1/cfs/{cf}/coverage';
+
+/** The path of a call, without its query or the CF in it. */
+const pathOf = (call: FakeCall) => call.path.split('?')[0].replace(/^\/v1\/cfs\/[^/]+\/coverage$/, COVERAGE);
+
+/** The coverage answer of a CF with `n` running droplets whose runtime could not be read. */
+const unparsed = (n: number) => ({ app_cf_states: {}, unparsed_runtime_droplets: n });
+
 /** Answers every scanner path with an empty or plain result, unless `over` answers it. */
 function answers(over: Partial<Record<string, Answer>> = {}): Answer {
   return call => {
-    const path = call.path.split('?')[0];
+    const path = pathOf(call);
     const own = over[`${call.id} ${path}`] ?? over[path];
     if (own) {
       return own(call);
     }
     switch (path) {
       case '/v1/access': return access();
+      case COVERAGE: return unparsed(0);
       case '/v1/summary': return summary(0);
       case '/v1/apps': return { apps: [], scope: 'visible' };
       case '/v1/findings': return { rows: [], next: '', scope: 'visible', total: 0 };
@@ -190,9 +200,9 @@ const texts = (harness: RouterTestingHarness, selector: string) => all(harness, 
 /** Each CF's place in the export menu: its text, then the text of its buttons. */
 const exportChoices = (harness: RouterTestingHarness) => all(harness, '[data-test="export-cf"]')
   .map(li => Array.from(li.childNodes).filter(n => n.nodeType !== Node.COMMENT_NODE).map(n => n.textContent!.trim()).filter(Boolean));
-const callsTo = (host: FakeHost, path: string) => host.calls.filter(c => c.path.split('?')[0] === path);
-/** The calls for findings: every call but the access question the page starts with. */
-const asked = (host: FakeHost) => host.calls.map(c => c.path.split('?')[0]).filter(path => path !== '/v1/access');
+const callsTo = (host: FakeHost, path: string) => host.calls.filter(c => pathOf(c) === path);
+/** The calls for findings: every call but the questions the page asks once a visit. */
+const asked = (host: FakeHost) => host.calls.map(pathOf).filter(path => path !== '/v1/access' && path !== COVERAGE);
 const query = () => new URLSearchParams(TestBed.inject(Router).url.split('?')[1] ?? '');
 
 const box = (harness: RouterTestingHarness, name: string) => one(harness, `input[type="checkbox"][data-test="${name}"]`) as HTMLInputElement;
@@ -907,8 +917,8 @@ describe('VulnerabilitiesPageComponent', () => {
         const gate = (path: string) => (state.gates[path] = deferred()).promise;
         const answer = answers({ '/v1/summary': () => summary(3) });
         const host = new Host(async call => {
-          const path = call.path.split('?')[0];
-          if (path !== '/v1/access') {
+          const path = pathOf(call);
+          if (path !== '/v1/access' && path !== COVERAGE) {
             await gate(path);
             if (state.down) {
               throw new HostError(502, 'unreachable', 'down');
@@ -952,7 +962,7 @@ describe('VulnerabilitiesPageComponent', () => {
 
         // The same again changes nothing, so it is not spoken again.
         box(harness, 'severity-LOW').click();
-        await vi.waitFor(() => expect(host.calls).toHaveLength(5));
+        await vi.waitFor(() => expect(host.calls).toHaveLength(6));
         await release(state, first);
         await release(state, second);
         expect(heard).toEqual([DOWN]);
@@ -961,7 +971,7 @@ describe('VulnerabilitiesPageComponent', () => {
         // and the one that is no longer true is not left for a reader to find.
         state.down = false;
         box(harness, 'severity-LOW').click();
-        await vi.waitFor(() => expect(host.calls).toHaveLength(7));
+        await vi.waitFor(() => expect(host.calls).toHaveLength(8));
         await release(state, first);
         expect([shown(harness), spoken(harness)]).toEqual([rest, ['']]);
         await release(state, second);
@@ -971,7 +981,7 @@ describe('VulnerabilitiesPageComponent', () => {
         // And go down again between two loads.
         state.down = true;
         box(harness, 'severity-LOW').click();
-        await vi.waitFor(() => expect(host.calls).toHaveLength(9));
+        await vi.waitFor(() => expect(host.calls).toHaveLength(10));
         await release(state, first);
         expect([shown(harness), spoken(harness)]).toEqual([half, ['']]);
         await release(state, second);
@@ -1856,7 +1866,8 @@ describe('VulnerabilitiesPageComponent', () => {
       const next = deferred();
       const answer = answers();
       const host = new Host(
-        call => (call.path.startsWith('/v1/access') ? access() : down ? refused() : next.promise.then(() => answer(call))),
+        // The questions asked once a visit are answered all along.
+        call => (['/v1/access', COVERAGE].includes(pathOf(call)) ? answer(call) : down ? refused() : next.promise.then(() => answer(call))),
         listed([foundation('a')]),
       );
       const harness = await render(`/vulnscan?view=${view}`, host);
@@ -3255,6 +3266,7 @@ describe('VulnerabilitiesPageComponent', () => {
 
     expect(texts(harness, '[data-test="none-visible"]')).toEqual(['No apps are visible to you']);
     expect(callsTo(host, '/v1/summary')).toHaveLength(0);
+    expect(callsTo(host, COVERAGE)).toHaveLength(0);
   });
 
   it('unserved count line', async () => {
@@ -3461,5 +3473,258 @@ describe('VulnerabilitiesPageComponent', () => {
     const harness = await render('/vulnscan', new Host(answers(), listed([], 1)));
     expect(texts(harness, '[data-test="no-scanner"]')).toEqual(['No connected Cloud Foundry endpoint has a scanner']);
     expect(texts(harness, '[data-test="unserved"]')).toEqual(['1 connected Cloud Foundry endpoint has no scanner']);
+  });
+
+  describe('runtimes that could not be read', () => {
+    const WHOLE = ' (all that you can see, whatever the filters)';
+    const lines = (harness: RouterTestingHarness) => texts(harness, '[data-test="coverage-alert"]');
+    const spoken = (harness: RouterTestingHarness) => texts(harness, '[role="alert"]');
+    const total = (harness: RouterTestingHarness) => texts(harness, '[data-test="unread-runtimes"]');
+    const down = () => { throw new HostError(502, 'unreachable', 'down'); };
+    const FAILED = 'CF a: its unreadable runtimes could not be counted';
+
+    it.each([
+      [3, ['CF a: 3 running droplets have a runtime whose version could not be read. Its vulnerabilities are not counted']],
+      [1, ['CF a: 1 running droplet has a runtime whose version could not be read. Its vulnerabilities are not counted']],
+      [0, []],
+    ])('names a CF with %i of them, and counts them with the totals', async (n, expected) => {
+      const harness = await render('/vulnscan', new Host(answers({ [COVERAGE]: () => unparsed(n) }), listed([foundation('a')])));
+
+      expect(lines(harness)).toEqual(expected);
+      expect(spoken(harness)).toEqual([expected.join('')]);
+      expect(!!one(harness, '[role="group"][aria-label="Incomplete coverage"]')).toBe(expected.length > 0);
+      expect(total(harness)).toEqual([`Running droplets with an unreadable runtime: ${n}${WHOLE}`]);
+      expect(one(harness, '[data-test="by-severity"]')!.nextElementSibling!.getAttribute('data-test')).toBe('unread-runtimes');
+    });
+
+    it('says when they could not be counted, with a dash and never 0', async () => {
+      const harness = await render('/vulnscan', new Host(answers({ [COVERAGE]: down }), listed([foundation('a')])));
+
+      expect(lines(harness)).toEqual([FAILED]);
+      expect(spoken(harness)).toEqual([FAILED]);
+      expect(total(harness)).toEqual(['Running droplets with an unreadable runtime: —']);
+    });
+
+    it('adds up the CFs that answered, and says that one did not', async () => {
+      const host = new Host(
+        answers({ [`a ${COVERAGE}`]: () => unparsed(2), [`b ${COVERAGE}`]: () => unparsed(1), [`c ${COVERAGE}`]: down }),
+        listed([foundation('a'), foundation('b'), foundation('c')]),
+      );
+      const harness = await render('/vulnscan', host);
+
+      expect(total(harness)).toEqual([`Running droplets with an unreadable runtime: 3, counting only the Cloud Foundry endpoints that could be read${WHOLE}`]);
+      expect(lines(harness)).toEqual([
+        'CF a: 2 running droplets have a runtime whose version could not be read. Its vulnerabilities are not counted',
+        'CF b: 1 running droplet has a runtime whose version could not be read. Its vulnerabilities are not counted',
+        'CF c: its unreadable runtimes could not be counted',
+      ]);
+    });
+
+    it('gives a CF that answered nothing its one line', async () => {
+      const host = new Host(answers({ '/v1/summary': down, '/v1/findings': down, [COVERAGE]: down }), listed([foundation('a')]));
+      const harness = await render('/vulnscan', host);
+
+      expect(lines(harness)).toEqual(['CF a: unreachable']);
+    });
+
+    it.each([
+      ['list', '/vulnscan', '/v1/findings', 'CF a: its list could not be read in full'],
+      ['app counts', '/vulnscan?show=statistics', '/v1/apps', 'CF a: its apps could not be counted'],
+    ])('says it as well when the %s failed and the totals did not', async (_name, url, path, line) => {
+      const harness = await render(url, new Host(answers({ [path]: down, [COVERAGE]: down }), listed([foundation('a')])));
+
+      expect(lines(harness)).toEqual([line, FAILED]);
+      expect(spoken(harness)).toEqual([line + FAILED]);
+    });
+
+    it('asks once a visit, whatever the filters and the view', async () => {
+      const host = new Host(answers({ [COVERAGE]: () => unparsed(1) }), listed([foundation('a')]));
+      const harness = await render('/vulnscan', host);
+      const before = [lines(harness), total(harness)];
+
+      await click(harness, box(harness, 'severity-LOW'));
+      await click(harness, one(harness, '[data-test="view-cve"]'));
+
+      expect(callsTo(host, COVERAGE)).toHaveLength(1);
+      expect([lines(harness), total(harness)]).toEqual(before);
+    });
+
+    it('shows no count with nothing to ask for totals, and the line all the same', async () => {
+      const host = new Host(answers({ [COVERAGE]: () => unparsed(1) }), listed([foundation('a')]));
+      const harness = await render('/vulnscan?severity=none', host);
+
+      expect(total(harness)).toEqual([]);
+      expect(lines(harness)).toHaveLength(1);
+    });
+
+    it('shows no count when no scanner was asked for totals', async () => {
+      const host = new Host(answers({ [COVERAGE]: () => unparsed(1) }), listed([foundation('a')]));
+      const harness = await render('/vulnscan?cf=off', host);
+
+      expect(texts(harness, '[data-test="affected-total"]')).toEqual(['Droplets affected: — (no scanner was asked)']);
+      expect(total(harness)).toEqual([]);
+      expect(lines(harness)).toContain('CF a: 1 running droplet has a runtime whose version could not be read. Its vulnerabilities are not counted');
+    });
+
+    it('asks again on Retry when they could not be counted, and keeps what it shows until then', async () => {
+      let up = false;
+      const gate = deferred();
+      const host = new Host(
+        answers({
+          '/v1/summary': () => (up ? summary(3) : down()),
+          [COVERAGE]: () => (up ? gate.promise.then(() => unparsed(0)) : down()),
+        }),
+        listed([foundation('a')]),
+      );
+      const harness = await render('/vulnscan', host);
+      expect(lines(harness)).toEqual(['CF a: its totals could not be read']);
+      const heard = listen(harness, '[role="alert"]');
+
+      up = true;
+      one(harness, '[data-test="totals-retry"]')!.click();
+      await vi.waitFor(() => expect(texts(harness, '[data-test="affected-total"]')).toEqual(['3 droplets affected, in 3 apps']));
+
+      // The totals are back, the count is still being read.
+      expect(callsTo(host, COVERAGE)).toHaveLength(2);
+      expect(total(harness)).toEqual(['Running droplets with an unreadable runtime: —']);
+      expect(lines(harness)).toEqual([]);
+
+      gate.resolve();
+      await settle(harness);
+      expect(total(harness)).toEqual([`Running droplets with an unreadable runtime: 0${WHOLE}`]);
+      expect(lines(harness)).toEqual([]);
+      expect(heard).toEqual([]);
+    });
+
+    it('asks again when the filters change and it could not be counted', async () => {
+      let up = false;
+      const gate = deferred();
+      const host = new Host(
+        answers({
+          '/v1/summary': () => (up ? summary(3) : down()),
+          [COVERAGE]: () => (up ? gate.promise.then(() => unparsed(0)) : down()),
+        }),
+        listed([foundation('a')]),
+      );
+      const harness = await render('/vulnscan', host);
+      const heard = listen(harness, '[role="alert"]');
+
+      up = true;
+      box(harness, 'severity-LOW').click();
+      await vi.waitFor(() => expect(texts(harness, '[data-test="affected-total"]')).toEqual(['3 droplets affected, in 3 apps']));
+
+      // The totals are back, the count is still being read.
+      expect(callsTo(host, COVERAGE)).toHaveLength(2);
+      expect(lines(harness)).toEqual([]);
+
+      gate.resolve();
+      await settle(harness);
+      expect(callsTo(host, COVERAGE)).toHaveLength(2);
+      expect(total(harness)).toEqual([`Running droplets with an unreadable runtime: 0${WHOLE}`]);
+      expect(lines(harness)).toEqual([]);
+      expect(heard).toEqual([]);
+    });
+
+    it('takes its line away on a filter change that brings the count', async () => {
+      let up = false;
+      const host = new Host(answers({ [COVERAGE]: () => (up ? unparsed(0) : down()) }), listed([foundation('a')]));
+      const harness = await render('/vulnscan', host);
+      expect(lines(harness)).toEqual([FAILED]);
+
+      up = true;
+      await click(harness, box(harness, 'severity-LOW'));
+
+      expect(callsTo(host, COVERAGE)).toHaveLength(2);
+      expect(lines(harness)).toEqual([]);
+      expect(spoken(harness)).toEqual(['']);
+      expect(total(harness)).toEqual([`Running droplets with an unreadable runtime: 0${WHOLE}`]);
+    });
+
+    it('asks once when the filters change while Retry is still asking', async () => {
+      let up = false;
+      const gate = deferred();
+      const host = new Host(
+        answers({
+          '/v1/summary': () => (up ? summary(3) : down()),
+          [COVERAGE]: () => (up ? gate.promise.then(() => unparsed(0)) : down()),
+        }),
+        listed([foundation('a')]),
+      );
+      const harness = await render('/vulnscan', host);
+
+      up = true;
+      one(harness, '[data-test="totals-retry"]')!.click();
+      await vi.waitFor(() => expect(callsTo(host, COVERAGE)).toHaveLength(2));
+      box(harness, 'severity-LOW').click();
+      await vi.waitFor(() => expect(callsTo(host, '/v1/summary')).toHaveLength(3));
+      gate.resolve();
+      await settle(harness);
+
+      expect(callsTo(host, COVERAGE)).toHaveLength(2);
+      expect(total(harness)).toEqual([`Running droplets with an unreadable runtime: 0${WHOLE}`]);
+    });
+
+    it('speaks of a load on Retry only once the count asked again is there', async () => {
+      let again = false;
+      const gate = deferred();
+      const host = new Host(
+        answers({
+          'a /v1/summary': down,
+          'b /v1/summary': () => (again ? down() : summary(1)),
+          [`a ${COVERAGE}`]: () => (again ? gate.promise.then(() => unparsed(1)) : down()),
+        }),
+        listed([foundation('a'), foundation('b')]),
+      );
+      const harness = await render('/vulnscan', host);
+      const first = 'CF a: its totals could not be read';
+      const second = 'CF b: its totals could not be read';
+      const heard = listen(harness, '[role="alert"]');
+
+      again = true;
+      one(harness, '[data-test="totals-retry"]')!.click();
+      await vi.waitFor(() => expect(lines(harness)).toEqual([first, second]));
+      expect(spoken(harness)).toEqual([first]);
+      expect(heard).toEqual([]);
+
+      gate.resolve();
+      await settle(harness);
+      const unread = 'CF a: 1 running droplet has a runtime whose version could not be read. Its vulnerabilities are not counted';
+      expect(heard).toEqual([first + second + unread]);
+    });
+
+    it('does not ask again on Retry when they were counted', async () => {
+      const host = new Host(answers({ '/v1/summary': down, [COVERAGE]: () => unparsed(1) }), listed([foundation('a')]));
+      const harness = await render('/vulnscan', host);
+
+      await click(harness, one(harness, '[data-test="totals-retry"]'));
+
+      expect(callsTo(host, '/v1/summary')).toHaveLength(2);
+      expect(callsTo(host, COVERAGE)).toHaveLength(1);
+    });
+
+    it('holds back neither the totals nor the list, and speaks once it is there', async () => {
+      const gate = deferred();
+      const host = new Host(
+        answers({ '/v1/summary': () => summary(3), '/v1/findings': down, [COVERAGE]: () => gate.promise.then(() => unparsed(1)) }),
+        listed([foundation('a')]),
+      );
+      const harness = await create(host);
+      void harness.navigateByUrl('/vulnscan');
+      const noList = 'CF a: its list could not be read in full';
+      await vi.waitFor(() => expect(lines(harness)).toEqual([noList]));
+      expect(texts(harness, '[data-test="affected-total"]')).toEqual(['3 droplets affected, in 3 apps']);
+      expect(total(harness)).toEqual([]);
+      expect(spoken(harness)).toEqual(['']);
+      const heard = listen(harness, '[role="alert"]');
+
+      gate.resolve();
+      await settle(harness);
+
+      // That CF has its line for a failure already; the droplets are another matter.
+      const unread = 'CF a: 1 running droplet has a runtime whose version could not be read. Its vulnerabilities are not counted';
+      expect(lines(harness)).toEqual([noList, unread]);
+      expect(heard).toEqual([noList + unread]);
+      expect(total(harness)).toEqual([`Running droplets with an unreadable runtime: 1${WHOLE}`]);
+    });
   });
 });

@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, ElementRef, computed, effect, injec
 import { toSignal } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, Params, Router } from '@angular/router';
 import { PageHeaderComponent } from '@stratosui/core';
-import { DropletGroup, Filters, Foundation, SummaryView, VulnscanHost, loadAccess, loadApps, loadSummary, pagesFor, queriesFor } from '@stratosui/vulnscan-core';
+import { DropletGroup, Filters, Foundation, SummaryView, VulnscanHost, loadAccess, loadApps, loadCoverage, loadSummary, pagesFor, queriesFor } from '@stratosui/vulnscan-core';
 
 import { VULNSCAN_HOST } from '../../vulnscan-host';
 import { AboutCountsComponent } from './about-counts.component';
@@ -10,7 +10,7 @@ import { ByAppViewComponent } from './by-app-view.component';
 import { ByBuildpackViewComponent } from './by-buildpack-view.component';
 import { ByCveViewComponent } from './by-cve-view.component';
 import { ByPackageViewComponent } from './by-package-view.component';
-import { NO_TOTALS, coverageLines, inSentence, isAbort, missingCfs, silentCfs } from './coverage';
+import { NO_TOTALS, coverageLines, inSentence, isAbort, missingCfs, runtimeLines, silentCfs } from './coverage';
 import { VULNSCAN_ENDPOINTS } from './endpoints';
 import { ExportMenuComponent } from './export-menu.component';
 import { FilterBarComponent } from './filter-bar.component';
@@ -87,6 +87,16 @@ export class VulnerabilitiesPageComponent {
   });
 
   readonly ready = computed(() => this.access() !== undefined && this.served().length > 0 && !this.noneVisible());
+
+  // Not narrowed by the filters, so asked once a visit. A CF's count that
+  // failed is asked for again with the totals and on a change of filters.
+  // The totals and the list do not wait for it; the lines a screen reader
+  // hears do.
+  private readonly runtimesRes = resource({
+    params: () => (this.ready() ? this.served() : undefined),
+    loader: ({ params, abortSignal }) => loadCoverage(this.host, params, abortSignal),
+  });
+  readonly runtimes = computed(() => (this.runtimesRes.hasValue() ? this.runtimesRes.value() : undefined));
 
   /** What to choose before there is anything to ask the scanners. */
   readonly choose = computed(() => [
@@ -207,27 +217,42 @@ export class VulnerabilitiesPageComponent {
     computation: ({ settled, now }, previous) => (settled ? now : new Set([...now].filter(cf => previous?.value.has(cf)))),
   });
 
+  // While the count is asked for again its lines stay as they were: the
+  // old failure of a CF whose totals line has just gone must not show.
+  private readonly runtimeShown = linkedSignal<{ reading: boolean; lines: string[] }, string[]>({
+    source: () => {
+      // Only without its totals does a CF's line say enough. Access needs no
+      // such care: the count is not asked before the page is ready.
+      const failed = (this.summary()?.outcomes ?? []).filter(o => !o.ok);
+      return { reading: this.runtimesRes.isLoading(), lines: runtimeLines(this.runtimes() ?? [], new Set(failed.map(o => o.foundation.apiUrl))) };
+    },
+    computation: ({ reading, lines }, previous) => (reading ? previous?.value ?? [] : lines),
+  });
+
   /**
    * One line per CF whose answer is missing, whichever load found it, and
    * per CF not asked. Access is asked once a visit, so its failures count
    * only until the page is ready: from then on the totals and the list
-   * ask each CF themselves.
+   * ask each CF themselves. Last, what each CF's scanner could not read.
    */
   readonly coverage = computed(() => [
     ...coverageLines(this.summary()?.outcomes ?? [], this.listFailed(), this.ready() ? [] : this.access() ?? [], this.statistics.on() ? this.statistics.apps()?.incomplete ?? [] : [], this.silent()),
     ...this.missing().map(m => m.line),
+    ...this.runtimeShown(),
   ]);
 
   /**
    * Those lines as a screen reader hears them, each once. They can change
    * with each of the two answers, and an alert interrupts and is read as
-   * a whole: so until both are there it gets no new line, and only loses
-   * those that hold no longer, which is not spoken. With nothing to read
-   * there is nothing to wait for, but that is known only once access is.
+   * a whole: so until both are there, and so is the count of unread
+   * runtimes, it gets no new line, and only loses those that hold no
+   * longer, which is not spoken. With nothing to read there is nothing to
+   * wait for, but that is known only once access is.
    */
   readonly coverageSaid = linkedSignal<{ settled: boolean; lines: string[] }, string[]>({
     source: () => ({
-      settled: (this.access() !== undefined || !!this.accessRes.error()) && (!this.ready() || !this.asking() || this.settled()),
+      settled: (this.access() !== undefined || !!this.accessRes.error())
+        && (!this.ready() || (this.runtimes() !== undefined && !this.runtimesRes.isLoading() && (!this.asking() || this.settled()))),
       lines: this.coverage(),
     }),
     computation: ({ settled, lines }, previous) => (settled ? [...new Set(lines)] : (previous?.value ?? []).filter(line => lines.includes(line))),
@@ -311,6 +336,12 @@ export class VulnerabilitiesPageComponent {
         this.focusView();
       }
     });
+    // New filters are a new load, so they ask again for a count that
+    // failed: else its line stays with no Retry once the totals are read.
+    effect(() => {
+      this.filters();
+      untracked(() => this.askRuntimesAgain());
+    });
     // A change of view reads a list afresh, so it is also the time to ask
     // again for totals that are missing.
     effect(() => {
@@ -355,10 +386,22 @@ export class VulnerabilitiesPageComponent {
     this.focusView();
   }
 
-  /** Asks for the totals, and for the counts per app if there are any. It does nothing while they are read. */
+  /**
+   * Asks for the totals, for the counts per app if there are any, and for
+   * a count of unread runtimes that failed. It does nothing for those
+   * being read.
+   */
   askTotalsAgain(): void {
     this.summaryRes.reload();
     this.appsRes.reload();
+    this.askRuntimesAgain();
+  }
+
+  /** Asks again for every CF's unread runtimes when the count of one failed. */
+  private askRuntimesAgain(): void {
+    if (this.runtimes()?.some(o => !o.ok)) {
+      this.runtimesRes.reload();
+    }
   }
 
   private focusView(): void {
