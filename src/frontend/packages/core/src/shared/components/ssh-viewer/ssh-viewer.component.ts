@@ -61,6 +61,8 @@ export class SshViewerComponent implements OnInit, OnDestroy {
   private xterm!: Terminal;
 
   private xtermFitAddon = new FitAddon();
+  // xterm has already sent the text of a key that is down.
+  private keyIsDown = false;
 
   private msgSubscription!: Subscription;
   private connectSubscription!: Subscription;
@@ -93,7 +95,9 @@ export class SshViewerComponent implements OnInit, OnDestroy {
         }
       });
 
-    this.xterm = new Terminal();
+    // Without this option xterm hides its output from screen readers, and
+    // nothing tells a page that one is running, so it is always on.
+    this.xterm = new Terminal({ screenReaderMode: true });
     this.xterm.loadAddon(this.xtermFitAddon);
     this.xterm.open(this.container().nativeElement);
     this.xterm.textarea?.setAttribute('aria-describedby', 'ssh-tab-hint');
@@ -101,11 +105,11 @@ export class SshViewerComponent implements OnInit, OnDestroy {
     this.xterm.attachCustomKeyEventHandler(e => this.handleKey(e));
     this.resize();
 
-    this.xterm.onKey(e => {
-      if (this.msgSubscription && !this.msgSubscription.closed) {
-        this.sshInput().next(JSON.stringify({ key: e.key }));
-      }
-    });
+    this.xterm.textarea?.addEventListener('input', e => this.handleInput(e as InputEvent));
+    this.xterm.textarea?.addEventListener('blur', () => this.keyIsDown = false);
+
+    // Not onKey: pasted and composed text comes only as data.
+    this.xterm.onData(data => this.send(data));
 
     this.xterm.onResize(size => {
       if (this.msgSubscription && !this.msgSubscription.closed) {
@@ -116,7 +120,22 @@ export class SshViewerComponent implements OnInit, OnDestroy {
     this.reconnect();
   }
 
+  private send(data: string) {
+    if (this.msgSubscription && !this.msgSubscription.closed) {
+      this.sshInput().next(JSON.stringify({ key: data }));
+    }
+  }
+
+  // Text that arrives without a key, for example from dictation or an emoji
+  // picker. In screen reader mode xterm leaves it out.
+  handleInput(e: InputEvent) {
+    if (e.inputType === 'insertText' && e.data && !this.keyIsDown) {
+      this.send(e.data);
+    }
+  }
+
   handleKey(e: KeyboardEvent): boolean {
+    this.keyIsDown = e.type !== 'keyup';
     if (e.ctrlKey && e.shiftKey && e.code === 'KeyM') {
       // Chrome opens its profile menu on Ctrl+Shift+M otherwise.
       e.preventDefault();
@@ -125,7 +144,15 @@ export class SshViewerComponent implements OnInit, OnDestroy {
       }
       return false;
     }
-    return !(e.key === 'Tab' && (this.tabMovesFocus() || !this.isConnected()));
+    if (e.key === 'Tab' && (this.tabMovesFocus() || !this.isConnected())) {
+      return false;
+    }
+    // In screen reader mode xterm sends a key to the shell and lets the browser
+    // use it too: Shift+Tab would leave the terminal, F5 would reload the page.
+    if (e.type === 'keydown' && /^(Tab|F\d+|Page(Up|Down))$/.test(e.key)) {
+      e.preventDefault();
+    }
+    return true;
   }
 
   public resize() {

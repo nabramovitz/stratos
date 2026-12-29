@@ -6,13 +6,17 @@ import { Subject } from 'rxjs';
 import { CoreModule } from '../../../core/core.module';
 import { SshViewerComponent } from './ssh-viewer.component';
 
+const terminalOptions = vi.hoisted(() => [] as unknown[]);
+const terminal = vi.hoisted(() => ({ data: (_: string) => { } }));
+
 // happy-dom has no canvas, so xterm cannot open a real terminal.
 vi.mock('xterm', () => ({
   Terminal: class {
+    constructor(options?: unknown) { terminalOptions.push(options); }
     loadAddon() { }
     open() { }
     attachCustomKeyEventHandler() { }
-    onKey() { }
+    onData(listener: (data: string) => void) { terminal.data = listener; }
     onResize() { }
     focus() { }
     reset() { }
@@ -70,6 +74,7 @@ describe('SshViewerComponent', () => {
   describe('with a connection', () => {
     let stream: Subject<string>;
     let status: Subject<number>;
+    let sent: string[];
 
     const text = (): string => fixture.nativeElement.textContent.replace(/\s+/g, ' ').trim();
     const progressBar = (): Element | null => fixture.nativeElement.querySelector('app-progress-bar');
@@ -80,7 +85,10 @@ describe('SshViewerComponent', () => {
       fixture = TestBed.createComponent(SshViewerComponent);
       component = fixture.componentInstance;
       fixture.componentRef.setInput('sshStream', stream);
-      fixture.componentRef.setInput('sshInput', new Subject<string>());
+      sent = [];
+      const input = new Subject<string>();
+      input.subscribe(message => sent.push(JSON.parse(message).key));
+      fixture.componentRef.setInput('sshInput', input);
       fixture.componentRef.setInput('connectionStatus', status);
       fixture.detectChanges();
       await fixture.whenStable();
@@ -163,6 +171,54 @@ describe('SshViewerComponent', () => {
       await fixture.whenStable();
       expect(component.handleKey(key('keydown', { key: 'Tab' }))).toBe(false);
       expect(fixture.nativeElement.querySelector('[role="status"]').textContent).toContain('Disconnected');
+    });
+
+    it('gives the terminal output to screen readers', () => {
+      expect(terminalOptions.at(-1)).toMatchObject({ screenReaderMode: true });
+    });
+
+    // true: the shell gets the key; prevented: the browser does not use it too.
+    it('keeps the browser from using a key that goes to the shell', async () => {
+      const press = (init: KeyboardEventInit) => {
+        const event = new KeyboardEvent('keydown', { ...init, cancelable: true });
+        return { toShell: component.handleKey(event), prevented: event.defaultPrevented };
+      };
+      status.next(1);
+      await fixture.whenStable();
+      for (const init of [{ key: 'Tab' }, { key: 'Tab', shiftKey: true }, { key: 'F1' }, { key: 'F5' }, { key: 'F12' },
+        { key: 'PageUp' }, { key: 'PageDown' }]) {
+        expect(press(init), JSON.stringify(init)).toEqual({ toShell: true, prevented: true });
+      }
+      // Typed text and the arrow keys change the text box a screen reader reads from.
+      for (const key of ['a', 'F', 'ArrowLeft', 'Backspace']) {
+        expect(press({ key }), key).toEqual({ toShell: true, prevented: false });
+      }
+
+      component.tabMovesFocus.set(true);
+      expect(press({ key: 'Tab' })).toEqual({ toShell: false, prevented: false });
+    });
+
+    it('sends typed and pasted text to the shell', () => {
+      terminal.data('l');
+      terminal.data('ls -l\rpwd\r');
+      expect(sent).toEqual(['l', 'ls -l\rpwd\r']);
+    });
+
+    // Dictation and the emoji picker put text in the text box without a key.
+    it('sends text that arrives without a key, and does not send a key twice', () => {
+      const insert = (data: string, inputType = 'insertText') => component.handleInput(new InputEvent('input', { data, inputType }));
+      insert('list files');
+      expect(sent).toEqual(['list files']);
+
+      component.handleKey(new KeyboardEvent('keydown', { key: 'a' }));
+      insert('a');
+      expect(sent).toEqual(['list files']);
+
+      component.handleKey(new KeyboardEvent('keyup', { key: 'a' }));
+      insert('é', 'insertCompositionText');
+      expect(sent).toEqual(['list files']);
+      insert('again');
+      expect(sent).toEqual(['list files', 'again']);
     });
 
     it('clears the progress bar once connected', async () => {
