@@ -1,6 +1,6 @@
 // What the page says of an org's apps. They are as the scanner last found
 // them, so no text claims more than was seen then.
-import { Affected, OrgRow, OrgTotals } from '@stratosui/vulnscan-core';
+import { Affected, OrgRow, OrgTotals, OrgVuln } from '@stratosui/vulnscan-core';
 
 import { counted, instancesOf, severityCounts } from '../vulnerabilities/lists';
 
@@ -28,12 +28,18 @@ export function appsNow({ apps, runStates, checked }: Pick<OrgRow, 'apps' | 'run
   if (apps.total === 0) {
     return 'No apps';
   }
+  const states = statesOf(runStates);
+  const parts = states.map(({ words, apps: n }) => `${n} ${words}`).join(', ');
+  return states.some(({ state }) => MAY_RUN.includes(state)) ? parts : `No apps running: ${parts}`;
+}
+
+/** The states that apps are in, in the order they are told. One from a newer scanner cannot be named here, so it is unknown. */
+export function statesOf(runStates: Record<string, number>): { state: string; words: string; apps: number }[] {
   const known = new Set(STATES.map(([state]) => state));
-  // A state from a newer scanner is one this page cannot name.
   const others = Object.entries(runStates).reduce((n, [state, count]) => (known.has(state) ? n : n + count), 0);
-  const counts = (state: string) => (runStates[state] ?? 0) + (state === 'unknown' ? others : 0);
-  const parts = STATES.filter(([state]) => counts(state) > 0).map(([state, words]) => `${counts(state)} ${words}`).join(', ');
-  return MAY_RUN.some(state => counts(state) > 0) ? parts : `No apps running: ${parts}`;
+  return STATES
+    .map(([state, words]) => ({ state, words, apps: (runStates[state] ?? 0) + (state === 'unknown' ? others : 0) }))
+    .filter(({ apps }) => apps > 0);
 }
 
 /** The first `most` names, and how many more there are. */
@@ -42,9 +48,24 @@ export function shortened(names: string[], most: number): string {
   return names.slice(0, most).join(', ') + (more > 0 ? ` +${more} more` : '');
 }
 
-/** An org's vulnerabilities by severity. Without any, "none" would be a guess while an app has no scan result. */
-export function vulnsBySeverity({ bySeverity, vulns, unscanned }: Pick<OrgRow, 'bySeverity' | 'vulns' | 'unscanned'>): string {
-  return vulns.length === 0 && unscanned > 0 ? `none found, ${counted(unscanned, 'app')} not scanned` : severityCounts(bySeverity);
+/** An org's vulnerabilities by severity. Without any, "none" would be a guess while something in it was not checked. */
+export function vulnsBySeverity({ bySeverity, vulns, unscanned, unread }: Pick<OrgRow, 'bySeverity' | 'vulns' | 'unscanned' | 'unread'>): string {
+  const notScanned = vulns.length === 0 && unscanned > 0 ? [`${counted(unscanned, 'app')} not scanned`] : [];
+  // Said beside vulnerabilities too: nothing else tells in which org it is.
+  const notRead = unread > 0 ? [`${counted(unread, 'droplet')} partly checked`] : [];
+  const unchecked = [...notScanned, ...notRead];
+  return [vulns.length === 0 && unchecked.length > 0 ? 'none found' : severityCounts(bySeverity), ...unchecked].join(', ');
+}
+
+/** The apps with a vulnerability: by name when they are few and known, else how many. Those with the same name are told once, with their number. */
+export function appsOf({ apps, appNames }: Pick<OrgVuln, 'apps' | 'appNames'>): string {
+  if (!appNames) {
+    return apps === undefined ? 'not known' : counted(apps, 'app');
+  }
+  return [...new Set(appNames)].map(name => {
+    const same = appNames.filter(n => n === name).length;
+    return same > 1 ? `${name} (${counted(same, 'app')})` : name;
+  }).join(', ');
 }
 
 /** What is said of the orgs without a vulnerability, left out of the list or in it. */
@@ -66,5 +87,5 @@ export function orgsLine(t: OrgTotals): string {
 
 export function vulnsLine(t: OrgTotals): string {
   const many = t.vulns === 1 ? '1 vulnerability' : `${t.vulns} vulnerabilities`;
-  return t.vulns === 0 ? 'No vulnerabilities' : `${many}, ${t.fixable} with a fix: ${severityCounts(t.bySeverity)}`;
+  return t.vulns === 0 ? 'No vulnerabilities found' : `${many}, ${t.fixable} with a fix: ${severityCounts(t.bySeverity)}`;
 }

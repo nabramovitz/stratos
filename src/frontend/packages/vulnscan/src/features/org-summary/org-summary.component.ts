@@ -1,22 +1,25 @@
-import { NgTemplateOutlet, formatDate } from '@angular/common';
+import { formatDate } from '@angular/common';
 import { ChangeDetectionStrategy, Component, ElementRef, LOCALE_ID, computed, inject, input, linkedSignal, output, resource, signal, viewChild } from '@angular/core';
+import { RouterLink } from '@angular/router';
 import { SignalListComponent, closeOnLeave } from '@stratosui/core';
 import {
   EVERY, Filters, Foundation, OrgRow, OrgVuln, Severity, loadOrgs, orgTotals, severityRank, uniqueFoundations, vulnsOf,
 } from '@stratosui/vulnscan-core';
 
 import { VULNSCAN_HOST } from '../../vulnscan-host';
-import { coverageLine, isAbort, missingCfs } from '../vulnerabilities/coverage';
+import { CardsComponent } from '../vulnerabilities/cards.component';
+import { coverageLine, isAbort, missingCfs, unreadLine } from '../vulnerabilities/coverage';
 import { VULNSCAN_ENDPOINTS } from '../vulnerabilities/endpoints';
 import { FilterBarComponent } from '../vulnerabilities/filter-bar.component';
 import { Field, canonical, chosen, isEvery, isNone, namedFoundations, sameFilters } from '../vulnerabilities/filters';
 import { rememberHidden } from '../vulnerabilities/hidden';
 import { lastRead } from '../vulnerabilities/last-read';
-import { ListRows, NAME_SORTS, rowList, severityCountsKey, severityPill } from '../vulnerabilities/lists';
+import { ListRows, NAME_SORTS, RowListConfig, rowList, severityCountsKey, severityPill } from '../vulnerabilities/lists';
 import { VULNSCAN_PLACES, VulnscanPlaces } from '../vulnerabilities/places';
 import { SeverityComponent } from '../vulnerabilities/severity.component';
+import { orgStatistics } from './org-statistics';
 import { OrgViewKind, Shown } from './shown';
-import { affectedOf, appsNow, orgsLine, shortened, vulnsBySeverity, vulnsLine, withoutLine } from './wording';
+import { affectedOf, appsNow, appsOf, orgsLine, shortened, vulnsBySeverity, vulnsLine, withoutLine } from './wording';
 
 const VIEWS: readonly { kind: OrgViewKind; label: string }[] = [{ kind: 'org', label: 'By org' }, { kind: 'cve', label: 'By CVE' }];
 
@@ -33,7 +36,7 @@ const ORGS_NAMED = 3;
 @Component({
   selector: 'app-vulnscan-org-summary',
   standalone: true,
-  imports: [NgTemplateOutlet, SignalListComponent, FilterBarComponent, SeverityComponent],
+  imports: [RouterLink, SignalListComponent, CardsComponent, FilterBarComponent, SeverityComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: { class: 'flex flex-1 min-h-0 flex-col gap-4 text-content-text' },
   templateUrl: './org-summary.component.html',
@@ -87,12 +90,34 @@ export class OrgSummaryComponent {
   private readonly failed = computed(() => (this.answer()?.outcomes ?? []).filter(o => !o.ok));
   readonly answered = computed(() => (this.answer()?.outcomes ?? []).some(o => o.ok));
 
+  /** Per CF, the droplets with a program that could not be read: over all the orgs, whichever the filter leaves. */
+  private readonly unread = computed(() => (this.answer()?.outcomes ?? []).flatMap(o => {
+    const orgs = o.ok ? o.value.orgs : [];
+    // A scanner from before it counted them does not say.
+    const said = orgs.every(org => org.unparsed_runtime_droplets !== undefined);
+    const having = orgs.filter(org => org.unparsed_runtime_droplets > 0);
+    const droplets = having.reduce((n, org) => n + org.unparsed_runtime_droplets, 0);
+    // The scanner points to the apps of an org only for someone who may see them.
+    return said && droplets === 0 ? [] : [{ name: o.foundation.name, said, droplets, listed: having.some(org => !!org.cve_app_refs) }];
+  }));
+
   /** One line per CF whose orgs are missing, or are not as they should be. */
   readonly coverage = computed(() => [
     ...this.failed().map(o => coverageLine(o, 'its org summaries could not be read')),
     ...(this.answer()?.tooOld ?? []).map(f => `${f.name}: its scanner does not have org summaries yet, it has to be updated`),
     ...this.missing().map(m => m.line),
+    ...this.unread().map(({ name, said, droplets }) => (said
+      ? unreadLine(`${name}, all orgs`, droplets, this.onlyRunning() ? 'running droplet' : 'droplet')
+      : `${name}: its scanner does not say whether there are programs that could not be read, it has to be updated`)),
   ]);
+  private readonly onlyRunning = computed(() => this.query().droplets.every(group => group === 'running'));
+  /** The words of the way to these programs, where the viewer can see any. Only those in running droplets are listed. */
+  readonly showPrograms = computed(() => {
+    if (!this.query().droplets.includes('running') || !this.unread().some(u => u.listed)) {
+      return '';
+    }
+    return this.onlyRunning() ? 'Show the programs' : 'Show the programs in running droplets';
+  });
   /** Those lines as a screen reader hears them: once a load, when all of it is there. */
   readonly coverageSaid = linkedSignal<{ loading: boolean; lines: string[] }, string[]>({
     source: () => ({ loading: this.loading(), lines: this.coverage() }),
@@ -109,7 +134,7 @@ export class OrgSummaryComponent {
   private readonly vulns = computed(() => vulnsOf(this.orgs(), this.answer()?.vulns ?? []));
   /** The orgs known to have no vulnerability; none while the person chooses among the orgs. */
   private readonly without = computed(() => new Set(
-    isEvery(this.filters().orgs) ? this.orgs().filter(o => o.checked && o.unscanned === 0 && o.vulns.length === 0) : [],
+    isEvery(this.filters().orgs) ? this.orgs().filter(o => o.checked && o.unscanned === 0 && o.unread === 0 && o.vulns.length === 0) : [],
   ));
   private readonly orgsShown = computed(() => {
     const { vuln, everyOrg } = this.shown();
@@ -166,6 +191,15 @@ export class OrgSummaryComponent {
     visit: () => {},
   };
 
+  /** The cards are not those of columns, so there is no choice of columns beside them. */
+  private withStatistics<T>({ columnState, totalFilteredResults }: RowListConfig<T>): Pick<RowListConfig<T>, 'statistics' | 'columnState' | 'totalFilteredResults'> {
+    return this.shown().statistics
+      // A list without rows says that it is empty; the cards are there while there are orgs.
+      ? { statistics: this.statistics, columnState: undefined, totalFilteredResults: this.orgCount }
+      : { statistics: this.statistics, columnState, totalFilteredResults };
+  }
+  private readonly orgCount = computed(() => this.orgs().length);
+
   private readonly quiet = { emit: () => {} };
   private readonly retried = { emit: () => this.focusView() };
   private readonly several = computed(() => uniqueFoundations(this.foundations()).length > 1);
@@ -201,6 +235,7 @@ export class OrgSummaryComponent {
       { header: 'Severity', key: 'severity', sortField: v => severityRank(v.severity), kind: 'pill', render: v => v.severity, pillColor: v => severityPill(v.severity), widthHint: '8rem' },
       { header: 'Fix', key: 'fix', sortField: v => (v.fix_available ? 'available' : 'none known'), render: v => (v.fix_available ? 'available' : 'none known'), widthHint: '8rem' },
       { header: 'Orgs', key: 'orgs', sortField: v => v.orgNames.length, render: v => shortened(v.orgNames, ORGS_NAMED), open: v => this.openVuln(v), widthHint: '16rem' },
+      { header: 'Apps', key: 'apps', sortField: v => v.apps ?? null, render: appsOf, widthHint: '16rem' },
     ],
     getRowKey: v => v.vuln_id,
     itemName: 'vulnerability',
@@ -211,6 +246,10 @@ export class OrgSummaryComponent {
     retried: this.retried,
   });
 
+  readonly cards = computed(() => orgStatistics({
+    orgs: this.orgs(), vulns: this.vulns(), foundations: this.foundations(), view: this.shown().view,
+    partial: this.failed().length + this.missing().length + (this.answer()?.tooOld.length ?? 0) > 0,
+  }));
   private readonly statistics = {
     on: computed(() => this.shown().statistics),
     choose: (statistics: boolean) => this.change({ statistics }),
@@ -218,9 +257,17 @@ export class OrgSummaryComponent {
   // One CF needs no column that names it on every row.
   readonly orgConfig = computed(() => {
     const list = this.orgList();
-    return { ...list, columns: list.columns.filter(c => c.key !== 'cf' || this.several()), statistics: this.statistics };
+    return { ...list, columns: list.columns.filter(c => c.key !== 'cf' || this.several()), ...this.withStatistics(list) };
   });
-  readonly vulnConfig = computed(() => ({ ...this.vulnList(), statistics: this.statistics }));
+  // A scanner from before it counted the apps of a vulnerability has nothing for that column.
+  readonly countsApps = computed(() => {
+    const answers = (this.answer()?.outcomes ?? []).flatMap(o => (o.ok ? [o.value] : []));
+    return answers.length === 0 || answers.some(a => !!a.named_apps);
+  });
+  readonly vulnConfig = computed(() => {
+    const list = this.vulnList();
+    return { ...list, columns: list.columns.filter(c => c.key !== 'apps' || this.countsApps()), ...this.withStatistics(list) };
+  });
 
   constructor() {
     closeOnLeave(this.aboutOpen, () => this.aboutButton()!.nativeElement.parentElement!, () => this.aboutButton()!.nativeElement);
