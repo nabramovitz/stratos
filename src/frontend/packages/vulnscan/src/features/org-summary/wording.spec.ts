@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { affectedOf, appsNow } from './wording';
+import { affectedOf, appsNow, shortened, withoutLine } from './wording';
 
 const org = (runStates: Record<string, number>, total = Object.values(runStates).reduce((n, x) => n + x, 0), checked = true) =>
   appsNow({ apps: { total, affected: 0 }, runStates, checked });
@@ -19,6 +19,25 @@ describe('appsNow', () => {
     [org({ unknown: 4 }, 4, false), 'Not checked yet'],
     [org({}, 0, false), 'Not checked yet'],
   ])('%s', (text, expected) => expect(text).toBe(expected));
+});
+
+describe('shortened', () => {
+  it.each<[string[], string]>([
+    [[], ''],
+    [['a'], 'a'],
+    [['a', 'b', 'c'], 'a, b, c'],
+    [['a', 'b', 'c', 'd'], 'a, b, c +1 more'],
+    [['a', 'b', 'c', 'd', 'e'], 'a, b, c +2 more'],
+  ])('%j', (names, expected) => expect(shortened(names, 3)).toBe(expected));
+});
+
+describe('withoutLine', () => {
+  it.each<[number, boolean, string]>([
+    [1, false, '1\u00a0org has no vulnerability of these severities'],
+    [59, false, '59\u00a0orgs have no vulnerability of these severities'],
+    [1, true, 'All orgs, with the 1 that has no vulnerability of these severities'],
+    [59, true, 'All orgs, with the 59 that have no vulnerability of these severities'],
+  ])('%i, shown: %s', (orgs, shown, expected) => expect(withoutLine(orgs, shown)).toBe(expected));
 });
 
 describe('affectedOf', () => {

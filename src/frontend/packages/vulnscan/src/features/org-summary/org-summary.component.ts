@@ -2,21 +2,26 @@ import { NgTemplateOutlet, formatDate } from '@angular/common';
 import { ChangeDetectionStrategy, Component, ElementRef, LOCALE_ID, computed, inject, input, linkedSignal, output, resource, signal, viewChild } from '@angular/core';
 import { SignalListComponent, closeOnLeave } from '@stratosui/core';
 import {
-  EVERY, Filters, Foundation, OrgRow, OrgVuln, loadOrgs, orgTotals, severityRank, uniqueFoundations, vulnsOf,
+  EVERY, Filters, Foundation, OrgRow, OrgVuln, Severity, loadOrgs, orgTotals, severityRank, uniqueFoundations, vulnsOf,
 } from '@stratosui/vulnscan-core';
 
 import { VULNSCAN_HOST } from '../../vulnscan-host';
 import { coverageLine, isAbort, missingCfs } from '../vulnerabilities/coverage';
 import { VULNSCAN_ENDPOINTS } from '../vulnerabilities/endpoints';
 import { FilterBarComponent } from '../vulnerabilities/filter-bar.component';
-import { Field, canonical, chosen, isNone, namedFoundations, sameFilters } from '../vulnerabilities/filters';
+import { Field, canonical, chosen, isEvery, isNone, namedFoundations, sameFilters } from '../vulnerabilities/filters';
+import { rememberHidden } from '../vulnerabilities/hidden';
 import { lastRead } from '../vulnerabilities/last-read';
-import { ListRows, NAME_SORTS, counted, rowList, severityCounts, severityCountsKey, severityPill } from '../vulnerabilities/lists';
+import { ListRows, NAME_SORTS, rowList, severityCountsKey, severityPill } from '../vulnerabilities/lists';
 import { VULNSCAN_PLACES, VulnscanPlaces } from '../vulnerabilities/places';
+import { SeverityComponent } from '../vulnerabilities/severity.component';
 import { OrgViewKind, Shown } from './shown';
-import { affectedOf, appsNow, orgsLine, vulnsLine } from './wording';
+import { affectedOf, appsNow, orgsLine, shortened, vulnsBySeverity, vulnsLine, withoutLine } from './wording';
 
 const VIEWS: readonly { kind: OrgViewKind; label: string }[] = [{ kind: 'org', label: 'By org' }, { kind: 'cve', label: 'By CVE' }];
+
+/** The most orgs a row for a vulnerability names. */
+const ORGS_NAMED = 3;
 
 /**
  * The orgs the viewer may have a summary of, and the vulnerabilities in
@@ -28,7 +33,7 @@ const VIEWS: readonly { kind: OrgViewKind; label: string }[] = [{ kind: 'org', l
 @Component({
   selector: 'app-vulnscan-org-summary',
   standalone: true,
-  imports: [NgTemplateOutlet, SignalListComponent, FilterBarComponent],
+  imports: [NgTemplateOutlet, SignalListComponent, FilterBarComponent, SeverityComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: { class: 'flex flex-1 min-h-0 flex-col gap-4 text-content-text' },
   templateUrl: './org-summary.component.html',
@@ -51,6 +56,7 @@ export class OrgSummaryComponent {
   readonly fields: readonly Field[] = ['foundations', 'orgs'];
   readonly filters = computed(() => canonical(this.shown().filters, this.foundations()), { equal: sameFilters });
   readonly aboutOpen = signal(false);
+  readonly totalsHidden = rememberHidden('totals');
 
   /** What to choose before there is anything to show. */
   readonly choose = computed(() => {
@@ -101,16 +107,40 @@ export class OrgSummaryComponent {
     return all.filter((_, i) => left.has(places[i]));
   });
   private readonly vulns = computed(() => vulnsOf(this.orgs(), this.answer()?.vulns ?? []));
+  /** The orgs known to have no vulnerability; none while the person chooses among the orgs. */
+  private readonly without = computed(() => new Set(
+    isEvery(this.filters().orgs) ? this.orgs().filter(o => o.checked && o.unscanned === 0 && o.vulns.length === 0) : [],
+  ));
   private readonly orgsShown = computed(() => {
-    const { vuln } = this.shown();
-    return vuln ? this.orgs().filter(o => o.vulns.includes(vuln)) : this.orgs();
+    const { vuln, everyOrg } = this.shown();
+    return this.orgs().filter(o => (vuln ? o.vulns.includes(vuln) : everyOrg || !this.without().has(o)));
+  });
+
+  /** Which orgs the list is about, when it is not simply all of them, and the button to change that. */
+  readonly orgsNote = computed(() => {
+    const { view, vuln, everyOrg, statistics } = this.shown();
+    if (statistics || !this.answered()) {
+      return undefined;
+    }
+    const all = { button: 'Show all orgs', click: () => this.showEveryOrg() };
+    if (vuln) {
+      return { text: `Only the orgs with ${vuln}`, ...all };
+    }
+    const { but, values } = this.filters().orgs;
+    if (!but && values.length === 1 && this.orgs().length === 1) {
+      return { text: `Only org ${this.orgs()[0].org_name}`, ...all };
+    }
+    const without = this.without().size;
+    return view === 'org' && without > 0
+      ? { text: withoutLine(without, everyOrg), button: everyOrg ? 'Hide those orgs' : 'Show all orgs', click: () => this.change({ everyOrg: !everyOrg }) }
+      : undefined;
   });
 
   private readonly totals = computed(() => orgTotals(this.orgs(), this.vulns()));
   readonly orgsLine = computed(() => orgsLine(this.totals()));
   readonly vulnsLine = computed(() => vulnsLine(this.totals()));
 
-  /** How old the numbers of each CF are: the apps are as of its last whole check. */
+  /** How old the numbers of each CF are: the apps are as of its last whole check. A warning when there is none, or not the newest. */
   readonly ages = computed(() => {
     const outcomes = this.answer()?.outcomes ?? [];
     return outcomes.flatMap(({ foundation, ...o }) => {
@@ -122,7 +152,7 @@ export class OrgSummaryComponent {
       const apps = !as_of ? 'apps not checked yet' : `apps as of ${this.time(as_of)}${last_pass_ok ? '' : ', as the check after that did not finish'}`;
       const results = results_from && results_to ? `; scan results from ${this.time(results_from)} to ${this.time(results_to)}` : '';
       const line = `${name}${apps}${results}`;
-      return [name ? line : line.charAt(0).toUpperCase() + line.slice(1)];
+      return [{ line: name ? line : line.charAt(0).toUpperCase() + line.slice(1), warns: !as_of || !last_pass_ok }];
     });
   });
 
@@ -146,7 +176,7 @@ export class OrgSummaryComponent {
     columns: [
       { header: 'Org', key: 'org', sortField: 'org_name', sorts: NAME_SORTS, render: o => o.org_name, open: o => this.openOrg(o), widthHint: '12rem' },
       { header: 'Cloud Foundry', key: 'cf', sortField: o => o.foundation.name, sorts: NAME_SORTS, render: o => o.foundation.name, widthHint: '10rem' },
-      { header: 'By severity', key: 'severity', sortField: o => severityCountsKey(o.bySeverity as Record<string, number>), render: o => severityCounts(o.bySeverity), widthHint: '15rem' },
+      { header: 'By severity', key: 'severity', sortField: o => severityCountsKey(o.bySeverity as Record<string, number>), render: vulnsBySeverity, widthHint: '15rem' },
       { header: 'Vulnerabilities', key: 'vulns', sortField: o => o.vulns.length, render: o => String(o.vulns.length), widthHint: '8rem' },
       { header: 'With a fix', key: 'fixable', sortField: 'fixable', render: o => String(o.fixable), widthHint: '6rem' },
       { header: 'Apps affected', key: 'apps', sortField: o => o.apps.affected, render: o => affectedOf(o.apps), widthHint: '7rem' },
@@ -170,7 +200,7 @@ export class OrgSummaryComponent {
       { header: 'Vulnerability', key: 'vuln', sortField: 'vuln_id', render: v => v.vuln_id, widthHint: '14rem' },
       { header: 'Severity', key: 'severity', sortField: v => severityRank(v.severity), kind: 'pill', render: v => v.severity, pillColor: v => severityPill(v.severity), widthHint: '8rem' },
       { header: 'Fix', key: 'fix', sortField: v => (v.fix_available ? 'available' : 'none known'), render: v => (v.fix_available ? 'available' : 'none known'), widthHint: '8rem' },
-      { header: 'Orgs', key: 'orgs', sortField: 'orgs', render: v => counted(v.orgs, 'org'), open: v => this.openVuln(v), widthHint: '7rem' },
+      { header: 'Orgs', key: 'orgs', sortField: v => v.orgNames.length, render: v => shortened(v.orgNames, ORGS_NAMED), open: v => this.openVuln(v), widthHint: '16rem' },
     ],
     getRowKey: v => v.vuln_id,
     itemName: 'vulnerability',
@@ -200,13 +230,17 @@ export class OrgSummaryComponent {
     this.change({ filters });
   }
 
+  setSeverities(severities: Severity[]): void {
+    this.setFilters({ ...this.filters(), severities });
+  }
+
   setView(view: OrgViewKind): void {
     this.change({ view, vuln: '' });
   }
 
-  /** Every org again: the button goes, so focus moves to that of the view. */
-  showEveryOrg(): void {
-    this.change({ vuln: '' });
+  /** No longer one org, or those with one vulnerability: the button can go, so focus moves to that of the view. */
+  private showEveryOrg(): void {
+    this.change({ filters: { ...this.filters(), orgs: EVERY }, vuln: '', everyOrg: this.shown().view === 'org' });
     this.focusView();
   }
 
@@ -218,7 +252,7 @@ export class OrgSummaryComponent {
     this.focusView('cve');
   }
 
-  // The number is of all the orgs, so all of them show.
+  // The names are of all the orgs, so all of them show.
   private openVuln(v: OrgVuln): void {
     this.change({ filters: { ...this.filters(), orgs: EVERY }, view: 'org', vuln: v.vuln_id, statistics: false });
     this.focusView('org');

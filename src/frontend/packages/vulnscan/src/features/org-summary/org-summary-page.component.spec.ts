@@ -91,6 +91,7 @@ async function open(url: string, answer = answers(), served: Foundation[] = [fou
       target!.click();
       await harness.fixture.whenStable();
     },
+    settled: () => harness.fixture.whenStable(),
     asked: () => host.calls.filter(c => c.path === '/v1/org-summaries').length,
     focused: () => document.activeElement?.getAttribute('data-test'),
     url: () => decodeURIComponent(TestBed.inject(Router).url),
@@ -101,7 +102,7 @@ describe('OrgSummaryPageComponent', () => {
   afterEach(() => localStorage.clear());
 
   it('lists the orgs, the worst first, with what their apps do', async () => {
-    const p = await open('/vulnscan/orgs');
+    const p = await open('/vulnscan/orgs?orgs=all');
     expect(p.texts('[data-test="orgs-line"]')).toEqual(['2 of 3 orgs affected: 2 of 4 apps, 2 of 6 instances (2 of the 4 running)']);
     expect(p.texts('[data-test="vulns-line"]')).toEqual(['3 vulnerabilities, 2 with a fix: CRITICAL 1, HIGH 1, LOW 1']);
     const rows = p.rows().map(cells => cells.join(' | '));
@@ -115,21 +116,92 @@ describe('OrgSummaryPageComponent', () => {
     const p = await open('/vulnscan/orgs');
     await p.click('[data-test="cell-open"]', 'beta');
     expect(p.url()).toBe('/vulnscan/orgs?org=a:g-beta&view=cve');
-    expect(p.rows().map(cells => cells.slice(0, 4).join(' | '))).toEqual([expect.stringContaining('CVE-2026-2 | HIGH | none known | 2 orgs'), expect.stringContaining('CVE-2026-3 | LOW | available | 1 org')]);
+    expect(p.rows().map(cells => cells.slice(0, 4).join(' | '))).toEqual([expect.stringContaining('CVE-2026-2 | HIGH | none known | alpha, beta'), expect.stringContaining('CVE-2026-3 | LOW | available | beta')]);
     expect(p.texts('[data-test="orgs-line"]')[0]).toContain('1 of 1 org affected');
     expect(p.focused()).toBe('view-cve');
 
-    await p.click('[data-test="cell-open"]', '2 orgs');
+    await p.click('[data-test="cell-open"]', 'alpha, beta');
     expect(p.url()).toBe('/vulnscan/orgs?cve=CVE-2026-2');
-    expect(p.texts('[data-test="only-vuln"]')).toEqual(['Only the orgs with CVE-2026-2']);
+    expect(p.texts('[data-test="orgs-shown"]')).toEqual(['Only the orgs with CVE-2026-2']);
     expect(p.rows().map(cells => cells[0])).toEqual(['alpha', 'beta']);
     expect(p.focused()).toBe('view-org');
 
-    await p.click('[data-test="every-org"]');
-    expect(p.rows()).toHaveLength(3);
-    expect(p.url()).toBe('/vulnscan/orgs');
+    await p.click('[data-test="every-org"]', 'Show all orgs');
+    expect(p.rows().map(cells => cells[0])).toEqual(['alpha', 'beta', 'empty']);
+    expect(p.url()).toBe('/vulnscan/orgs?orgs=all');
     expect(p.focused()).toBe('view-org');
     expect(p.asked()).toBe(1);
+  });
+
+  describe('orgs without a vulnerability', () => {
+    const LINE = '[data-test="orgs-shown"]';
+    const names = (p: Awaited<ReturnType<typeof open>>) => p.rows().map(cells => cells[0]);
+
+    it('are left out until all are asked for, and the totals count them', async () => {
+      const p = await open('/vulnscan/orgs');
+      expect(names(p)).toEqual(['alpha', 'beta']);
+      expect(p.texts(LINE)).toEqual(['1 org has no vulnerability of these severities']);
+      expect(p.texts('[data-test="orgs-line"]')[0]).toContain('2 of 3 orgs affected');
+
+      await p.click('[data-test="every-org"]', 'Show all orgs');
+      expect(p.url()).toBe('/vulnscan/orgs?orgs=all');
+      expect(names(p)).toEqual(['alpha', 'beta', 'empty']);
+      expect(p.texts(LINE)).toEqual(['All orgs, with the 1 that has no vulnerability of these severities']);
+      expect(p.focused()).toBe('every-org');
+
+      await p.click('[data-test="every-org"]', 'Hide those orgs');
+      expect(p.url()).toBe('/vulnscan/orgs');
+      expect(names(p)).toEqual(['alpha', 'beta']);
+      expect(p.focused()).toBe('every-org');
+      expect(p.asked()).toBe(1);
+    });
+
+    it('stay when they are named, or not checked yet', async () => {
+      const p = await open('/vulnscan/orgs?org=a:g-empty&org=a:g-beta');
+      expect(names(p)).toEqual(['beta', 'empty']);
+      expect(p.texts(LINE)).toEqual([]);
+      TestBed.resetTestingModule();
+      const q = await open('/vulnscan/orgs', answers({ '/v1/org-summaries': () => summaries({ as_of: undefined }) }));
+      expect(names(q)).toEqual(['alpha', 'beta', 'empty']);
+      expect(q.texts(LINE)).toEqual([]);
+    });
+
+    it('stay when an app has no scan result, and the row says so', async () => {
+      const states: Record<string, number>[] = [{ failed: 1, scanned: 2 }, { pending: 1 }, { unscanned: 1 }, { unsupported: 1 }, { newer_state: 1 }, { scanned: 1, stale: 1, no_droplet: 3 }, {}];
+      const p = await open('/vulnscan/orgs', answers({ '/v1/org-summaries': () => summaries({ cves: [], orgs: states.map((app_states, i) => org(`o${i}`, [], { app_states })) }) }));
+      expect(p.rows().map(cells => cells.slice(0, 2).join(' | '))).toEqual(['o0', 'o1', 'o2', 'o3', 'o4'].map(name => `${name} | none found, 1 app not scanned`));
+      expect(p.texts(LINE)).toEqual(['2 orgs have no vulnerability of these severities']);
+    });
+
+    it('stay when the filter for orgs leaves some out', async () => {
+      const p = await open('/vulnscan/orgs?without_org=a:g-beta');
+      expect(names(p)).toEqual(['alpha', 'empty']);
+      expect(p.texts(LINE)).toEqual([]);
+    });
+
+    it('can be shown when no other org is left', async () => {
+      const p = await open('/vulnscan/orgs', answers({ '/v1/org-summaries': () => summaries({ cves: [], orgs: [org('x', []), org('y', [])] }) }));
+      expect(p.texts(LINE)).toEqual(['2 orgs have no vulnerability of these severities']);
+      expect(p.texts('app-signal-list').join()).toContain('No orgs for these filters');
+      await p.click('[data-test="every-org"]');
+      expect(names(p)).toEqual(['x', 'y']);
+    });
+  });
+
+  it.each(['org', 'cve'])('names the one org chosen, with the way back to all, by %s', async view => {
+    const p = await open(`/vulnscan/orgs?org=a:g-beta&view=${view}`);
+    expect(p.texts('[data-test="orgs-shown"]')).toEqual(['Only org beta']);
+    await p.click('[data-test="every-org"]', 'Show all orgs');
+    expect(p.url()).toBe(view === 'org' ? '/vulnscan/orgs?orgs=all' : '/vulnscan/orgs?view=cve');
+    expect(p.focused()).toBe(`view-${view}`);
+  });
+
+  it('sorts the vulnerabilities by how many orgs have them, not by the names', async () => {
+    const p = await open('/vulnscan/orgs?view=cve', answers({ '/v1/org-summaries': () => summaries({ orgs: [org('zeta', [0]), ...['a', 'b', 'c', 'd'].map(n => org(n, [2])), org('beta', [1]), org('gamma', [1])] }) }));
+    const header = p.all('thead th').find(h => h.dataset['key'] === 'orgs')!;
+    header.querySelector<HTMLElement>('button, [role="button"]')!.click();
+    await p.settled();
+    expect(p.rows().map(cells => cells[3])).toEqual(['zeta', 'beta, gamma', 'a, b, c +1 more'].map(text => expect.stringContaining(text)));
   });
 
   it('asks again for another severity', async () => {
@@ -137,6 +209,19 @@ describe('OrgSummaryPageComponent', () => {
     await p.click('[data-test="severity-LOW"]');
     expect(p.asked()).toBe(2);
     expect(p.host.calls.at(-1)?.body).toMatchObject({ severities: ['CRITICAL', 'HIGH', 'MEDIUM', 'NEGLIGIBLE', 'UNKNOWN'] });
+  });
+
+  it('has severity between the views and the list, also with the filters and the totals hidden', async () => {
+    const p = await open('/vulnscan/orgs?severity=HIGH');
+    await p.click('[data-test="fold-filters"]');
+    await p.click('[data-test="fold-totals"]');
+    expect(p.texts('[data-test="filters-in-words"] li')).toEqual(['Droplets: Running']);
+    expect(p.all('[aria-label="Totals"], [data-test="age"]')).toEqual([]);
+    expect(p.all('[data-test="view-org"], [data-test="severity-all"], app-signal-list').map(e => e.dataset['test'] ?? 'list')).toEqual(['view-org', 'severity-all', 'list']);
+    await p.click('[data-test="reset-filters"]');
+    expect(p.url()).toBe('/vulnscan/orgs');
+    await p.click('[data-test="fold-totals"]');
+    expect(p.texts('[data-test="orgs-line"]')).toHaveLength(1);
   });
 
   it('offers the orgs that have a summary, and no field for spaces and apps', async () => {
@@ -168,6 +253,9 @@ describe('OrgSummaryPageComponent', () => {
   it('says when the check after the last whole one did not finish', async () => {
     const p = await open('/vulnscan/orgs', answers({ '/v1/org-summaries': () => summaries({ last_pass_ok: false }) }));
     expect(p.texts('[data-test="age"]')[0]).toContain('as the check after that did not finish');
+    // It is a warning, so it stays without the totals.
+    await p.click('[data-test="fold-totals"]');
+    expect(p.texts('[data-test="age"]')).toEqual([expect.stringContaining('as the check after that did not finish')]);
   });
 
   it('has the way to the statistics', async () => {
@@ -179,8 +267,8 @@ describe('OrgSummaryPageComponent', () => {
 
   it('shows nothing of a link that is no vulnerability ID', async () => {
     const p = await open('/vulnscan/orgs?cve=call%20555%20now');
-    expect(p.all('[data-test="only-vuln"]')).toEqual([]);
-    expect(p.rows()).toHaveLength(3);
+    expect(p.texts('[data-test="orgs-shown"]').join()).not.toContain('555');
+    expect(p.rows()).toHaveLength(2);
   });
 
   it('has a switch between apps and orgs for a viewer of both, which keeps the filters', async () => {
@@ -194,7 +282,7 @@ describe('OrgSummaryPageComponent', () => {
   it('takes an org auditor from the apps to the orgs, without a switch', async () => {
     const p = await open('/vulnscan', answers({ '/v1/access': () => access('org_summary', ['g-alpha']) }));
     expect(p.url()).toBe('/vulnscan/orgs');
-    expect(p.rows()).toHaveLength(3);
+    expect(p.rows()).toHaveLength(2);
     expect(p.all('[data-test^="switch-"]')).toEqual([]);
   });
 
