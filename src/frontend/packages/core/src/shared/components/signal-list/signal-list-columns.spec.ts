@@ -70,22 +70,33 @@ describe('startLayout', () => {
 });
 
 describe('columnAlign', () => {
+  const VERTICAL = { contentVertical: 'top', headerVertical: 'bottom' };
+
   it('starts left, a numeric column with its heading on the right', () => {
-    expect(columnAlign(NAME, undefined)).toEqual({ content: 'left', header: 'left' });
-    expect(columnAlign({ ...APPS, align: 'numeric' }, undefined)).toEqual({ content: 'numeric', header: 'right' });
-    expect(columnAlign({ ...APPS, align: 'center' }, undefined)).toEqual({ content: 'center', header: 'center' });
-    expect(columnAlign({ ...APPS, align: 'numeric', headerAlign: 'left' }, undefined)).toEqual({ content: 'numeric', header: 'left' });
+    expect(columnAlign(NAME, undefined)).toEqual({ content: 'left', header: 'left', ...VERTICAL });
+    expect(columnAlign({ ...APPS, align: 'numeric' }, undefined)).toEqual({ content: 'numeric', header: 'right', ...VERTICAL });
+    expect(columnAlign({ ...APPS, align: 'center' }, undefined)).toEqual({ content: 'center', header: 'center', ...VERTICAL });
+    expect(columnAlign({ ...APPS, align: 'numeric', headerAlign: 'left' }, undefined)).toEqual({ content: 'numeric', header: 'left', ...VERTICAL });
+  });
+
+  it('starts at the top, the heading at the bottom, unless the list says otherwise', () => {
+    expect(columnAlign({ ...NAME, verticalAlign: 'middle' }, undefined)).toEqual({ content: 'left', header: 'left', contentVertical: 'middle', headerVertical: 'bottom' });
+    expect(columnAlign({ ...NAME, headerVerticalAlign: 'top' }, undefined)).toEqual({ content: 'left', header: 'left', contentVertical: 'top', headerVertical: 'top' });
   });
 
   it('moves only the part that was changed', () => {
-    expect(columnAlign({ ...APPS, align: 'numeric' }, { apps: { content: 'left' } })).toEqual({ content: 'left', header: 'right' });
-    expect(columnAlign(NAME, { name: { content: 'right' } })).toEqual({ content: 'right', header: 'left' });
+    expect(columnAlign({ ...APPS, align: 'numeric' }, { apps: { content: 'left' } })).toEqual({ content: 'left', header: 'right', ...VERTICAL });
+    expect(columnAlign(NAME, { name: { content: 'right' } })).toEqual({ content: 'right', header: 'left', ...VERTICAL });
+    expect(columnAlign({ ...NAME, verticalAlign: 'middle' }, { name: { headerVertical: 'middle' } })).toEqual({ content: 'left', header: 'left', contentVertical: 'middle', headerVertical: 'middle' });
+    expect(columnAlign(NAME, { name: { contentVertical: 'bottom' } })).toEqual({ content: 'left', header: 'left', contentVertical: 'bottom', headerVertical: 'bottom' });
   });
 
   it('ignores what it does not know', () => {
-    for (const saved of [{ apps: { content: 'diagonal', header: 'numeric' } }, { apps: null }, 'x', null]) {
-      expect(columnAlign(APPS, saved as never)).toEqual({ content: 'left', header: 'left' });
+    const unknown = { content: 'diagonal', header: 'numeric', contentVertical: 'left', headerVertical: 'baseline' };
+    for (const saved of [{ apps: unknown }, { apps: null }, 'x', null]) {
+      expect(columnAlign(APPS, saved as never)).toEqual({ content: 'left', header: 'left', ...VERTICAL });
     }
+    expect(columnAlign(APPS, { apps: { ...unknown, content: 'right' } } as never)).toEqual({ content: 'right', header: 'left', ...VERTICAL });
   });
 });
 
@@ -658,6 +669,30 @@ describe('SignalListComponent columns', () => {
       expect([alignClasses(th('name')), alignClasses(one('row').querySelector('td')!)]).toEqual([['text-left'], ['text-left']]);
     });
 
+    const verticalClasses = (el: Element) => Array.from(el.classList).filter(c => /^align-/.test(c));
+
+    it('puts a class on the cells, the total and the heading for the height too', async () => {
+      host.totals.set({ label: 'Total', values: { apps: '5' } });
+      const seen = () => [appsCell(), root.querySelectorAll('tfoot td, tfoot th')[1], th('apps')].map(verticalClasses);
+      await apps({});
+      expect(seen()).toEqual([['align-top'], ['align-top'], ['align-bottom']]);
+      for (const verticalAlign of ['top', 'middle', 'bottom'] as const) {
+        await apps({ verticalAlign, headerVerticalAlign: 'middle' });
+        expect(seen()).toEqual([[`align-${verticalAlign}`], [`align-${verticalAlign}`], ['align-middle']]);
+      }
+      // The label of the totals stands in the first column.
+      host.config.update(c => ({ ...c, columns: [{ ...NAME, verticalAlign: 'bottom' }, APPS] }));
+      await fixture.whenStable();
+      expect(verticalClasses(root.querySelector('tfoot th')!)).toEqual(['align-bottom']);
+    });
+
+    it('puts the headings of the choice and the menu at the bottom, and leaves their cells at the top', async () => {
+      host.config.update(c => ({ ...c, columns: [SELECT, NAME, MENU] }));
+      await fixture.whenStable();
+      expect(Array.from(root.querySelectorAll('thead th')).map(verticalClasses)).toEqual([['align-bottom'], ['align-bottom'], ['align-bottom']]);
+      expect(Array.from(one('row').querySelectorAll('td')).map(verticalClasses)).toEqual([['align-top'], ['align-top'], ['align-top']]);
+    });
+
     it('puts the sort icon before the text of a right-aligned heading, for the eye only', async () => {
       const seen = [];
       for (const headerAlign of ['left', 'center', 'right'] as const) {
@@ -691,13 +726,14 @@ describe('SignalListComponent columns', () => {
       host.viewMode.set('card');
       await fixture.whenStable();
       const card = one('card').outerHTML;
-      await apps({ align: undefined });
+      await apps({ align: undefined, verticalAlign: 'middle', headerVerticalAlign: 'top' });
       expect(one('card').outerHTML).toBe(card);
     });
 
     it('works in a list without the panel', async () => {
-      host.config.update(({ columnState: _none, ...c }) => ({ ...c, columns: [NAME, { ...APPS, align: 'numeric' }] }));
+      host.config.update(({ columnState: _none, ...c }) => ({ ...c, columns: [NAME, { ...APPS, align: 'numeric', verticalAlign: 'middle' }] }));
       await fixture.whenStable();
+      expect(verticalClasses(appsCell())).toEqual(['align-middle']);
       expect([alignClasses(appsCell()), alignClasses(root.querySelectorAll('thead th')[1])]).toEqual([['tabular-nums', 'text-right'], ['text-right']]);
     });
   });
@@ -923,7 +959,8 @@ describe('SignalListComponent columns', () => {
     const radios = (group: HTMLElement) => Array.from(group.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
     const nameOf = (radio: HTMLInputElement) => radio.closest('label')!.querySelector('.sr-only:not(input)')!.textContent!.trim();
     const chosen = () => groups().map(g => nameOf(radios(g).find(r => r.checked)!));
-    const choose = async (part: 0 | 1, name: string) => {
+    /** 0 and 1: the content, across and up and down; 2 and 3: the heading. */
+    const choose = async (part: 0 | 1 | 2 | 3, name: string) => {
       const radio = radios(groups()[part]).find(r => nameOf(r) === name)!;
       radio.checked = true;
       radio.dispatchEvent(new Event('change', { bubbles: true }));
@@ -957,25 +994,37 @@ describe('SignalListComponent columns', () => {
 
     it('offers icon radio buttons, a group for each part', async () => {
       await click(button('apps'));
-      expect(groups().map(g => g.getAttribute('aria-label'))).toEqual(['Apps, content, horizontal', 'Apps, heading, horizontal']);
-      expect(groups().map(g => radios(g).map(nameOf))).toEqual([['Left', 'Center', 'Right', 'Numeric'], ['Left', 'Center', 'Right']]);
+      expect(groups().map(g => g.getAttribute('aria-label'))).toEqual(['Apps, content, horizontal', 'Apps, content, vertical', 'Apps, heading, horizontal', 'Apps, heading, vertical']);
+      expect(groups().map(g => radios(g).map(nameOf))).toEqual([['Left', 'Center', 'Right', 'Numeric'], ['Top', 'Middle', 'Bottom'], ['Left', 'Center', 'Right'], ['Top', 'Middle', 'Bottom']]);
       expect(groups().map(g => Array.from(g.querySelectorAll('[aria-hidden="true"]')).map(i => i.textContent!.trim())))
-        .toEqual([['format_align_left', 'format_align_center', 'format_align_right', '123'], ['format_align_left', 'format_align_center', 'format_align_right']]);
+        .toEqual([
+          ['format_align_left', 'format_align_center', 'format_align_right', '123'], ['vertical_align_top', 'vertical_align_center', 'vertical_align_bottom'],
+          ['format_align_left', 'format_align_center', 'format_align_right'], ['vertical_align_top', 'vertical_align_center', 'vertical_align_bottom'],
+        ]);
+      expect(Array.from(root.querySelectorAll<HTMLElement>('app-signal-list-align [data-test]')).map(r => r.dataset['test'])).toEqual([
+        'align-content-left', 'align-content-center', 'align-content-right', 'align-content-numeric', 'align-content-top', 'align-content-middle', 'align-content-bottom',
+        'align-heading-left', 'align-heading-center', 'align-heading-right', 'align-heading-top', 'align-heading-middle', 'align-heading-bottom',
+      ]);
       expect(groups().map(g => Array.from(g.querySelectorAll('label')).map(l => l.title))).toEqual(groups().map(g => radios(g).map(nameOf)));
       // One tab stop each: the radio buttons of a group share a name of their own.
       const names = groups().map(g => new Set(radios(g).map(r => r.name)));
-      expect([names[0].size, names[1].size, new Set([...names[0], ...names[1]]).size]).toEqual([1, 1, 2]);
-      expect(chosen()).toEqual(['Numeric', 'Right']);
+      expect([names.map(n => n.size), new Set(names.flatMap(n => [...n])).size]).toEqual([[1, 1, 1, 1], 4]);
+      expect(chosen()).toEqual(['Numeric', 'Top', 'Right', 'Bottom']);
     });
 
-    it('changes one part and leaves the other, without a message', async () => {
+    it('changes one part and leaves the others, without a message', async () => {
       await click(button('Note'));
       await choose(0, 'Numeric');
       expect(host.columns()).toEqual({ table: { align: { Note: { content: 'numeric' } } } });
-      expect([chosen(), isRight(one('row').children[1]), isRight(th('Note'))]).toEqual([['Numeric', 'Left'], true, false]);
-      await choose(1, 'Right');
+      expect([chosen(), isRight(one('row').children[1]), isRight(th('Note'))]).toEqual([['Numeric', 'Top', 'Left', 'Bottom'], true, false]);
+      await choose(2, 'Right');
       expect(host.columns()).toEqual({ table: { align: { Note: { content: 'numeric', header: 'right' } } } });
       expect([isRight(th('Note')), said()]).toEqual([true, '']);
+      await choose(1, 'Middle');
+      await choose(3, 'Top');
+      expect(host.columns()).toEqual({ table: { align: { Note: { content: 'numeric', header: 'right', contentVertical: 'middle', headerVertical: 'top' } } } });
+      expect([chosen(), one('row').children[1].classList.contains('align-middle'), th('Note').classList.contains('align-top'), said()])
+        .toEqual([['Numeric', 'Middle', 'Right', 'Top'], true, true, '']);
     });
 
     it('keeps the other columns, and Reset goes back to the start of each', async () => {
@@ -983,9 +1032,10 @@ describe('SignalListComponent columns', () => {
       await fixture.whenStable();
       await click(button('apps'));
       await choose(0, 'Left');
-      expect(host.columns()).toEqual({ table: { align: { Note: { header: 'center' }, apps: { content: 'left' } } } });
+      await choose(1, 'Bottom');
+      expect(host.columns()).toEqual({ table: { align: { Note: { header: 'center' }, apps: { content: 'left', contentVertical: 'bottom' } } } });
       await click(one('columns-reset'));
-      expect([host.columns(), chosen()]).toEqual([{}, ['Numeric', 'Right']]);
+      expect([host.columns(), chosen()]).toEqual([{}, ['Numeric', 'Top', 'Right', 'Bottom']]);
     });
 
     it('stays open while its column moves, and does not drag it', async () => {
@@ -1063,6 +1113,44 @@ describe('SignalListComponent columns', () => {
       await fixture.whenStable();
       expect(boxes()).toEqual([true, true, true]);
       expect(one('row').querySelectorAll('.material-icons.shrink-0, .rounded-full.shrink-0')).toHaveLength(2);
+    });
+
+    const heading = (key: string) => th(key).querySelector<HTMLElement>('[data-heading]')!;
+    /** Of a heading: on one line, and whether something in it is cut off. */
+    const headingOf = (key: string) => [th(key).classList.contains('whitespace-nowrap'), th(key).classList.contains('whitespace-normal'), !!heading(key).querySelector('.truncate')];
+
+    // Name sorts and Note does not.
+    it('covers the heading, and leaves the others on one line', async () => {
+      const before = ['name', 'Note', 'State'].map(headingOf);
+      expect(before.map(([oneLine]) => oneLine)).toEqual([true, true, true]);
+      const texts = headers().map(h => h.textContent);
+      host.columns.set({ table: { wrap: ['Note', 'name'] } });
+      await fixture.whenStable();
+      expect(['name', 'Note'].map(headingOf)).toEqual([[false, true, false], [false, true, false]]);
+      expect(headingOf('State')).toEqual(before[2]);
+      expect(headers().map(h => h.textContent)).toEqual(texts);
+      host.columns.set({});
+      await fixture.whenStable();
+      expect(['name', 'Note', 'State'].map(headingOf)).toEqual(before);
+    });
+
+    it('breaks a word of the heading that is wider than the column, and keeps every line at its side', async () => {
+      host.columns.set({ table: { wrap: ['Note', 'name'] } });
+      await fixture.whenStable();
+      for (const key of ['name', 'Note']) {
+        const text = heading(key).querySelector('app-abbr-text')!.closest('.wrap-break-word')!;
+        expect([heading(key).contains(text), heading(key).classList.contains('max-w-full')]).toEqual([true, true]);
+      }
+      expect(heading('name').querySelector('.wrap-break-word')!.classList.contains('min-w-0')).toBe(true);
+      expect(heading('name').classList.contains('[text-align:inherit]')).toBe(true);
+    });
+
+    it('covers the heading in a list without the panel too', async () => {
+      host.config.update(({ columnState: _none, ...config }) => ({ ...config, columns: [NAME, { ...NOTE, wrap: true }] }));
+      await fixture.whenStable();
+      expect(Array.from(root.querySelectorAll('thead th')).map(h => h.classList.contains('whitespace-normal'))).toEqual([false, true]);
+      // On one line and not cut off, a text that could shrink would run under the sort icon.
+      expect(root.querySelector('thead button [class*="min-w-0"]')).toBeNull();
     });
 
     it('can be undone for the column, or for all of them with the columns', async () => {
@@ -1169,6 +1257,26 @@ describe('SignalListComponent columns', () => {
       await click(one('column-fit', panelRow('Note')));
       expect(host.columns().table!.widths!['Note']).toBe(70);
       expect(th('Note').style.minWidth).toBe('70px');
+    });
+
+    // Its content decides, and its heading only by its longest word.
+    it('a wrapped heading does not keep its column wide when it is fitted', async () => {
+      host.columns.set({ table: { wrap: ['Note'] } });
+      await fixture.whenStable();
+      layOut();
+      const widthOf = (key: string) => th(key).querySelector<HTMLElement>('[data-heading]')!.style.width;
+      const during: string[] = [];
+      for (const key of ['Note', 'name']) {
+        th(key).getBoundingClientRect = () => {
+          if (table().style.width === 'max-content') during.push(widthOf(key));
+          return box(0, 0, 100, 30)();
+        };
+      }
+      await open();
+      await click(one('column-fit', panelRow('Note')));
+      expect([during, widthOf('Note')]).toEqual([['min-content'], '']);
+      await click(one('column-fit', panelRow('name')));
+      expect([during, widthOf('name')]).toEqual([['min-content', ''], '']);
     });
 
     it('a double-click fits a column to its text, whatever the totals say', async () => {

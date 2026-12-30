@@ -14,7 +14,7 @@ import { focusGroup } from '../../utils/keyboard-regions';
 import { GroupChoiceComponent } from '../group-choice/group-choice.component';
 import { RESIZE_CURSOR, followPointer, startDrag } from './pointer-drag';
 import {
-  ArrangedColumn, PinnedColumns, SignalListColumnAlign, SignalListColumnLayout, SignalListColumnState, SignalListContentAlign, SignalListHeaderAlign,
+  ArrangedColumn, PinnedColumns, SignalListColumnAlign, SignalListColumnLayout, SignalListColumnState, SignalListContentAlign, SignalListHeaderAlign, SignalListVerticalAlign,
   arrangeColumns, columnAlign, columnKey, dropIn, isControlColumn, pinColumns, startLayout,
 } from './signal-list-columns';
 import { groupSeparator, numberSpaces, onesDigitEnd } from './signal-list-numbers';
@@ -291,7 +291,11 @@ export interface SignalListColumn<T> {
   align?: SignalListContentAlign;
   // The heading: without it on the right for a numeric column, else as `align`.
   headerAlign?: SignalListHeaderAlign;
-  // Whether a text that does not fit goes on below. Without it, it is cut off.
+  // In a row that is taller than the content, which is at the top without it;
+  verticalAlign?: SignalListVerticalAlign;
+  // and in the heading row: without it at the bottom, right above the content.
+  headerVerticalAlign?: SignalListVerticalAlign;
+  // Whether a text that does not fit goes on below, the heading too. Without it, it is cut off.
   wrap?: boolean;
   // Only in a list with columnState, as nobody could undo them elsewhere:
   // stays in view while the table scrolls sideways, as the title always does,
@@ -647,6 +651,7 @@ const COLUMN_WIDTH = '10rem';
 const ALIGN_CLASS: Record<SignalListContentAlign, string> = {
   left: 'text-left', center: 'text-center', right: 'text-right', numeric: 'text-right tabular-nums',
 };
+const VERTICAL_CLASS: Record<SignalListVerticalAlign, string> = { top: 'align-top', middle: 'align-middle', bottom: 'align-bottom' };
 // Of what opens the rest of a compound cell, which does not follow the text.
 const SELF_CLASS: Record<SignalListContentAlign, string> = {
   left: 'self-start', center: 'self-center', right: 'self-end', numeric: 'self-end',
@@ -732,6 +737,7 @@ export class SignalListComponent<T> implements AfterViewInit {
   readonly cellTemplates = contentChildren(SignalListCellTemplateDirective);
 
   readonly scrollBody = viewChild<ElementRef<HTMLElement>>('scrollBody');
+  private readonly table = viewChild<ElementRef<HTMLTableElement>>('table');
 
   private readonly host: ElementRef<HTMLElement> = inject(ElementRef);
 
@@ -825,6 +831,16 @@ export class SignalListComponent<T> implements AfterViewInit {
         this.alignNumbers();
       },
     });
+    // Wrapped headings, a resize and a larger text all change the height of
+    // the heading row, and the table's with it. An observer of its own: lining
+    // the numbers up changes the table too, and would start itself again.
+    effect(onCleanup => {
+      const table = this.table()?.nativeElement;
+      if (!table || typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver(() => this.measureHead());
+      observer.observe(table);
+      onCleanup(() => observer.disconnect());
+    });
     // The hint of a header goes away on Escape (WCAG 1.4.13). It follows the
     // header when the table scrolls, as it does to bring one that gets focus
     // into view: right after the focus, so the listener is there already.
@@ -862,6 +878,7 @@ export class SignalListComponent<T> implements AfterViewInit {
       this.resizeObserver = new ResizeObserver(() => {
         this.alignNumbers();
         this.measureOverflow();
+        this.measureHead();
       });
       this.resizeObserver.observe(el);
     }
@@ -947,6 +964,30 @@ export class SignalListComponent<T> implements AfterViewInit {
       });
     }
     return spacing;
+  }
+
+  private readonly headHeight = signal<number | null>(null);
+  // Wrapped headings could take the room of the rows: the heading row stays
+  // in view with up to half the list.
+  protected readonly headStays = signal(true);
+  // Not where the page scrolls, in a low or narrow window: there the row goes
+  // with the rows, and space kept free for it would push a control that gets
+  // the focus out of the window at the other side.
+  private readonly listScrolls = signal(true);
+  // How much of the rows it covers; null until it is measured.
+  protected readonly headCover = computed(() => {
+    const height = this.headHeight();
+    return height === null ? null : `${this.headStays() && this.listScrolls() ? height : 0}px`;
+  });
+
+  private measureHead(): void {
+    const head = this.table()?.nativeElement.tHead;
+    const area = this.scrollBody()?.nativeElement;
+    if (!head || !area) return;
+    const { height } = head.getBoundingClientRect();
+    this.headHeight.set(height);
+    this.headStays.set(height <= area.clientHeight / 2);
+    this.listScrolls.set(area.scrollHeight > area.clientHeight + 1);
   }
 
   private measureOverflow(): void {
@@ -1409,7 +1450,16 @@ export class SignalListComponent<T> implements AfterViewInit {
     return col.sorts?.includes('semver') ? 'version' : '';
   }
 
-  protected readonly alignClass = ALIGN_CLASS;
+  protected contentAlign(col: SignalListColumn<T>): string {
+    const { content, contentVertical } = this.alignOf(col);
+    return `${ALIGN_CLASS[content]} ${VERTICAL_CLASS[contentVertical]}`;
+  }
+
+  protected headingAlign(col: SignalListColumn<T>): string {
+    const { header, headerVertical } = this.alignOf(col);
+    return `${ALIGN_CLASS[header]} ${VERTICAL_CLASS[headerVertical]}`;
+  }
+
   protected readonly selfClass = SELF_CLASS;
 
   protected resetColumns(both: boolean): void {
@@ -1496,6 +1546,9 @@ export class SignalListComponent<T> implements AfterViewInit {
     if (col) col.style.width = 'auto';
     // A wrapped column has a least width.
     cell.style.minWidth = '';
+    // Its heading can go on below, down to its longest word.
+    const heading = this.wrapped().has(key) ? cell.querySelector<HTMLElement>('[data-heading]') : null;
+    if (heading) heading.style.width = 'min-content';
     // The totals name what they cover, which is longer than any value.
     if (foot) foot.style.display = 'none';
     this.alignNumbers(false);
@@ -1504,6 +1557,7 @@ export class SignalListComponent<T> implements AfterViewInit {
     if (col) col.style.cssText = before.col;
     if (foot) foot.style.cssText = before.foot;
     cell.style.cssText = before.cell;
+    if (heading) heading.style.width = '';
     Object.assign(scroller, { scrollLeft, scrollTop });
     this.saveWidths(key, { ...widths, [key]: Math.max(MIN_WIDTH, width) });
   }

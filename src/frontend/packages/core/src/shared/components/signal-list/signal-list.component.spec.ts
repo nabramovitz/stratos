@@ -185,17 +185,103 @@ describe('SignalListComponent', () => {
     }
   });
 
-  // The header row stays on top while the table scrolls. A control that gets
-  // the focus with Shift+Tab must stop below it (WCAG 2.4.11). The test DOM
-  // has no layout, so this checks the class. Not on the scroll area itself:
-  // that moves the rows when a header control gets the focus.
-  it('leaves room for the header row above the controls in the rows', async () => {
+  // In a low or narrow window the page scrolls and the list is as high as its
+  // rows (WCAG 1.4.10). On a page that makes the list a flex box, what is in
+  // it must not shrink, or no row is left to see.
+  it('does not shrink to its toolbar in a low window', async () => {
     const fixture = TestBed.createComponent(Host);
     await fixture.whenStable();
-    const table = fixture.nativeElement.querySelector('table') as HTMLTableElement;
-    expect(table.tHead!.className).toContain('sticky');
-    expect(table.tBodies[0].className).toContain('scroll-mt-10');
-    expect(table.tHead!.className).not.toContain('scroll-mt');
+    const list = (fixture.nativeElement as HTMLElement).querySelector('app-signal-list')!.firstElementChild!;
+    expect(['tight:h-auto', 'tight:shrink-0'].filter(c => !list.classList.contains(c))).toEqual([]);
+  });
+
+  // The heading row stays on top while the table scrolls. A control that gets
+  // the focus with Shift+Tab must stop below it (WCAG 2.4.11), and wrapped
+  // headings make it taller. The test DOM has no layout, so the heights are
+  // made up and this checks the style. Not on the scroll area itself: that
+  // moves the rows when a heading gets the focus.
+  describe('heading row', () => {
+    let observers: { run: () => void; targets: Set<Element> }[];
+    const setUp = async (heading: number, area: number) => {
+      const fixture = TestBed.createComponent(Host);
+      const root = fixture.nativeElement as HTMLElement;
+      const size = { heading, area, rows: 2000 };
+      vi.spyOn(HTMLTableSectionElement.prototype, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 0, 400, size.heading));
+      await fixture.whenStable();
+      const body = root.querySelector('[data-test="scroll-body"]')!;
+      Object.defineProperty(body, 'clientHeight', { configurable: true, get: () => size.area });
+      Object.defineProperty(body, 'scrollHeight', { configurable: true, get: () => size.rows });
+      const table = () => root.querySelector('table')!;
+      const resize = async (target: Element, change: Partial<typeof size>) => {
+        Object.assign(size, change);
+        observers.filter(o => o.targets.has(target)).forEach(o => o.run());
+        await fixture.whenStable();
+      };
+      await resize(table(), {});
+      const now = () => [table().tHead!.classList.contains('sticky'), table().tBodies[0].style.getPropertyValue('--list-head')];
+      return { fixture, body, table, resize, now };
+    };
+
+    beforeEach(() => {
+      observers = [];
+      vi.stubGlobal('ResizeObserver', class {
+        private readonly entry: (typeof observers)[number];
+        constructor(run: () => void) {
+          this.entry = { run, targets: new Set() };
+          observers.push(this.entry);
+        }
+        observe(target: Element) { this.entry.targets.add(target); }
+        unobserve(target: Element) { this.entry.targets.delete(target); }
+        disconnect() { this.entry.targets.clear(); }
+      });
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it('has its height kept free above the controls in the rows', async () => {
+      const { body, table, resize, now } = await setUp(88, 600);
+      expect(now()).toEqual([true, '88px']);
+      await resize(table(), { heading: 40 });
+      expect(now()).toEqual([true, '40px']);
+      expect(table().tBodies[0].className).toContain('scroll-mt-[calc(var(--list-head,2.5rem)+1.25rem)]');
+      expect(table().tBodies[0].className).toContain('scroll-mb-5');
+      expect(table().tHead!.className + body.className).not.toMatch(/scroll-m[tb]/);
+    });
+
+    it('scrolls away when it takes more than half the list', async () => {
+      const { body, table, resize, now } = await setUp(130, 260);
+      expect(now()).toEqual([true, '130px']);
+      await resize(table(), { heading: 131 });
+      expect(now()).toEqual([false, '0px']);
+      await resize(body, { area: 600 });
+      expect(now()).toEqual([true, '131px']);
+    });
+
+    // In a low or narrow window the page scrolls, and the row goes with it.
+    // Space kept free there would push a control out at the other side.
+    it('needs no space where the list is as high as its rows', async () => {
+      const { table, resize, now } = await setUp(232, 600);
+      expect(now()).toEqual([true, '232px']);
+      await resize(table(), { area: 2000 });
+      expect(now()).toEqual([true, '0px']);
+    });
+
+    it('is watched in the table on show', async () => {
+      const { fixture, table, resize, now } = await setUp(40, 600);
+      const before = table();
+      const viewMode = signal<'card' | 'table'>('card');
+      fixture.componentInstance.config = { ...fixture.componentInstance.config, viewMode };
+      await fixture.whenStable();
+      expect(table()).toBeNull();
+      viewMode.set('table');
+      await fixture.whenStable();
+      expect(table()).not.toBe(before);
+      expect(observers.some(o => o.targets.has(before))).toBe(false);
+      await resize(table(), { heading: 64 });
+      expect(now()).toEqual([true, '64px']);
+    });
   });
 
   // Two links in one cell can have the same text: an app's org and space

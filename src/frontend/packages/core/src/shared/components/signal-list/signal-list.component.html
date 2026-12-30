@@ -1,4 +1,4 @@
-<div class="flex flex-col h-full min-h-0 tight:h-auto tight:min-h-full border border-content-border rounded bg-content-bg">
+<div class="flex flex-col h-full min-h-0 tight:h-auto tight:min-h-full tight:shrink-0 border border-content-border rounded bg-content-bg">
   <span class="sr-only" role="status" data-test="result-status">{{ resultStatus() }}</span>
 
   <!-- Toolbar -->
@@ -745,7 +745,7 @@
         }
       </div>
     } @else {
-      <table [class.min-w-full]="!columnWidths()" [style.width]="tableWidth()" class="border-collapse table-fixed">
+      <table #table [class.min-w-full]="!columnWidths()" [style.width]="tableWidth()" class="border-collapse table-fixed">
         <colgroup>
           @if (favoriteColumn() || actionsColumn()) {
             <col class="w-[4.5rem]">
@@ -756,17 +756,17 @@
             }
           }
         </colgroup>
-        <thead class="sticky top-0 bg-content-secondary z-10 border-b border-content-border">
+        <thead [class.sticky]="headStays()" class="top-0 bg-content-secondary z-10 border-b border-content-border">
           <tr>
             @if (favoriteColumn() || actionsColumn()) {
-              <th class="text-left px-3 py-2 font-semibold text-sm text-content-text whitespace-nowrap">
+              <th class="text-left align-bottom px-3 py-2 font-semibold text-sm text-content-text whitespace-nowrap">
                 <!-- The star and kebab cells need no visible label; the header still names the column. -->
                 <span class="sr-only">{{ favoriteColumn() ? (actionsColumn() ? 'Favorite and actions' : 'Favorite') : 'Actions' }}</span>
               </th>
             }
             @for (col of visibleColumns(); track columnKey(col)) {
               @if (col.kind !== 'favorite' && col.kind !== 'actions') {
-                <th [class]="alignClass[alignOf(col).header] + ' px-3 py-2 font-semibold text-sm text-content-text whitespace-nowrap' + (config().columnState ? ' bg-content-secondary select-none' + (pinClass(col) || ' relative') : '')"
+                <th [class]="headingAlign(col) + ' px-3 py-2 font-semibold text-sm text-content-text ' + (wraps(col) ? 'whitespace-normal' : 'whitespace-nowrap') + (config().columnState ? ' bg-content-secondary select-none' + (pinClass(col) || ' relative') : '')"
                     [style.left.px]="pinned().left[columnKey(col)]"
                     [style.min-width]="wraps(col) ? columnWidth(col) : null"
                     [attr.data-key]="config().columnState ? columnKey(col) : null"
@@ -789,6 +789,7 @@
                   } @else if (isSortable(col)) {
                     <button
                       type="button"
+                      data-heading
                       (click)="onHeaderSort(col, $event.shiftKey)"
                       (keydown.shift.enter)="onHeaderSortKey(col, $event)"
                       (focus)="showColumnHint($event, col)"
@@ -797,9 +798,10 @@
                       [attr.title]="config().columnState ? col.header : null"
                       [class.select-none]="config().multiSort"
                       [class.flex-row-reverse]="alignOf(col).header === 'right'"
-                      class="inline-flex items-center gap-1 max-w-full hover:text-content-muted">
-                      <!-- Reversed, the icon would set the line that the headings stand on; as tall as the icon, the text stays centered beside it. -->
-                      <span [class.truncate]="config().columnState" [class.self-baseline]="alignOf(col).header === 'right'" [class.leading-6]="alignOf(col).header === 'right'"><app-abbr-text [text]="col.header" /></span>
+                      class="inline-flex items-center gap-1 max-w-full [text-align:inherit] hover:text-content-muted">
+                      <!-- Reversed, the icon would set the line that the headings stand on. A line of text is as tall as
+                           the icon, so that the last lines of all headings are level, wrapped or not. -->
+                      <span class="leading-6" [class.truncate]="config().columnState && !wraps(col)" [class.min-w-0]="wraps(col)" [class.wrap-break-word]="wraps(col)" [class.self-baseline]="alignOf(col).header === 'right'"><app-abbr-text [text]="col.header" /></span>
                       @if (sortDirectionFor(col) === 'asc') {
                         <span aria-hidden="true" class="material-icons text-base opacity-60 rotate-180">sort</span>
                       } @else if (sortDirectionFor(col) === 'desc') {
@@ -815,7 +817,7 @@
                     <!-- A choice column needs no visible label; the header still names it. -->
                     <span class="sr-only">Select</span>
                   } @else {
-                    <app-abbr-text [text]="col.header" />
+                    <span data-heading class="inline-block max-w-full leading-6" [class.wrap-break-word]="wraps(col)"><app-abbr-text [text]="col.header" /></span>
                   }
                   @if (config().columnState && !isControl(col)) {
                     <!-- For the pointer only: the Columns panel has buttons for it. -->
@@ -831,8 +833,9 @@
         </thead>
         <!-- A control that gets the focus stops below the sticky header row, not
              under it (WCAG 2.4.11). Padding on the scroll area would also move
-             the rows when a header control gets the focus. -->
-        <tbody class="[&_:is(a,button,input,select,[tabindex])]:scroll-mt-10">
+             the rows when a header control gets the focus. A line more than the
+             row needs, and one below: Firefox does not scroll for less than a line. -->
+        <tbody [style.--list-head]="headCover()" class="[&_:is(a,button,input,select,[tabindex])]:scroll-mt-[calc(var(--list-head,2.5rem)+1.25rem)] [&_:is(a,button,input,select,[tabindex])]:scroll-mb-5">
           @for (row of config().pagedItems(); track trackByRow($index, row); let i = $index, last = $last) {
             <tr data-test="row"
                 data-row-group
@@ -902,7 +905,7 @@
                 } @else {
                 <!-- favorite/actions kinds are excluded by the branch above -->
                 <!-- A fixed column stays in view on the row's own color. -->
-                <td [class]="alignClass[alignOf(col).content] + ' px-3 py-2 align-top text-sm text-content-text' + (pinClass(col) && ' bg-inherit' + pinClass(col))"
+                <td [class]="contentAlign(col) + ' px-3 py-2 text-sm text-content-text' + (pinClass(col) && ' bg-inherit' + pinClass(col))"
                     [attr.data-numeric]="numericOf(col)"
                     [style.left.px]="pinned().left[columnKey(col)]"
                     [class.wrap-break-word]="wraps(col)"
@@ -1053,7 +1056,7 @@
                 @if (col.kind !== 'favorite' && col.kind !== 'actions') {
                   @if (columnKey(col) === totalsLabelKey()) {
                     <th scope="row" [attr.data-numeric]="numericOf(col)"
-                        [class]="alignClass[alignOf(col).content] + ' px-3 py-2 align-top text-sm font-semibold' + (pinClass(col) && ' bg-content-secondary' + pinClass(col))"
+                        [class]="contentAlign(col) + ' px-3 py-2 text-sm font-semibold' + (pinClass(col) && ' bg-content-secondary' + pinClass(col))"
                         [style.left.px]="pinned().left[columnKey(col)]">
                       <span data-totals-label>{{ totals.label }}</span>&ngsp;
                       @if (!isTitleColumn(col) && totals.values[columnKey(col)]; as value) {
@@ -1062,7 +1065,7 @@
                     </th>
                   } @else {
                     <td [attr.data-numeric]="numericOf(col)"
-                        [class]="alignClass[alignOf(col).content] + ' px-3 py-2 align-top text-sm font-semibold' + (pinClass(col) && ' bg-content-secondary' + pinClass(col))"
+                        [class]="contentAlign(col) + ' px-3 py-2 text-sm font-semibold' + (pinClass(col) && ' bg-content-secondary' + pinClass(col))"
                         [style.left.px]="pinned().left[columnKey(col)]">{{ totals.values[columnKey(col)] }}</td>
                   }
                 }
