@@ -3,7 +3,7 @@ import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 
-import { SignalListColumnState, arrangeColumns, pinColumns } from './signal-list-columns';
+import { SignalListColumnState, arrangeColumns, columnAlign, pinColumns, startLayout } from './signal-list-columns';
 import { SignalListComponent } from './signal-list.component';
 import type { SignalListColumn, SignalListConfig, SignalListSort, SignalListTotals, SignalListViewMode } from './signal-list.component';
 
@@ -53,6 +53,39 @@ describe('arrangeColumns', () => {
 
   it('shows the title when what is saved would leave a table without columns', () => {
     expect(shown({ hidden: ['name', 'Note', 'apps', 'route'] })).toEqual(['select', 'menu', 'name']);
+  });
+});
+
+describe('startLayout', () => {
+  it('is empty for columns that ask for nothing', () => {
+    expect([startLayout([NAME, NOTE, MENU], false), startLayout([NAME, NOTE, MENU], true)]).toEqual([{}, {}]);
+  });
+
+  it('names the wrapped, frozen and hidden columns, each in its view', () => {
+    const cols: SignalListColumn<Row>[] = [SELECT, NAME, { ...NOTE, wrap: true }, { ...APPS, frozen: true }, { ...ROUTE, hidden: 'both' }];
+    expect(startLayout(cols, false)).toEqual({ wrap: ['Note'], fixed: ['name', 'apps'], hidden: ['route'] });
+    expect(startLayout(cols, true)).toEqual({ hidden: ['route'] });
+    expect(startLayout([NAME, { ...NOTE, hidden: 'card' }], false)).toEqual({});
+  });
+});
+
+describe('columnAlign', () => {
+  it('starts left, a numeric column with its heading on the right', () => {
+    expect(columnAlign(NAME, undefined)).toEqual({ content: 'left', header: 'left' });
+    expect(columnAlign({ ...APPS, align: 'numeric' }, undefined)).toEqual({ content: 'numeric', header: 'right' });
+    expect(columnAlign({ ...APPS, align: 'center' }, undefined)).toEqual({ content: 'center', header: 'center' });
+    expect(columnAlign({ ...APPS, align: 'numeric', headerAlign: 'left' }, undefined)).toEqual({ content: 'numeric', header: 'left' });
+  });
+
+  it('moves only the part that was changed', () => {
+    expect(columnAlign({ ...APPS, align: 'numeric' }, { apps: { content: 'left' } })).toEqual({ content: 'left', header: 'right' });
+    expect(columnAlign(NAME, { name: { content: 'right' } })).toEqual({ content: 'right', header: 'left' });
+  });
+
+  it('ignores what it does not know', () => {
+    for (const saved of [{ apps: { content: 'diagonal', header: 'numeric' } }, { apps: null }, 'x', null]) {
+      expect(columnAlign(APPS, saved as never)).toEqual({ content: 'left', header: 'left' });
+    }
   });
 });
 
@@ -525,10 +558,10 @@ describe('SignalListComponent columns', () => {
 
     it('say that Columns can change them, on keyboard focus too', async () => {
       const button = th('apps').querySelector('button')!;
-      const text = 'The Columns button can move, hide, freeze, wrap or size this column.';
+      const text = 'The Columns button can move, hide, freeze, wrap, align or size this column.';
       expect(document.getElementById(button.getAttribute('aria-describedby')!)!.textContent).toBe(text);
       expect(document.getElementById(th('name').querySelector('button')!.getAttribute('aria-describedby')!)!.textContent)
-        .toBe('The Columns button can hide, freeze, wrap or size this column.');
+        .toBe('The Columns button can hide, freeze, wrap, align or size this column.');
 
       vi.spyOn(button, 'matches').mockReturnValue(true); // :focus-visible
       button.focus();
@@ -556,6 +589,427 @@ describe('SignalListComponent columns', () => {
       one('scroll-body')!.dispatchEvent(new Event('scroll'));
       await fixture.whenStable();
       expect(one('column-hint')).toBeNull();
+    });
+  });
+
+  describe('start values', () => {
+    const wrapped = () => headers().map(h => h.dataset['key']).filter((_, i) => one('row').querySelectorAll('td')[i].classList.contains('wrap-break-word'));
+    const START: SignalListColumn<Row>[] = [NAME, { ...NOTE, wrap: true }, { ...APPS, frozen: true }, { ...ROUTE, hidden: 'table' }];
+    const list = async (columns: SignalListColumn<Row>[]) => {
+      host.config.update(c => ({ ...c, columns }));
+      await fixture.whenStable();
+    };
+
+    it('are how the list first shows, and nothing is saved', async () => {
+      await list(START);
+      expect([keys(), wrapped(), host.columns()]).toEqual([['name', 'apps', 'Note'], ['Note'], {}]);
+    });
+
+    it('give way to what a person saved, an empty list too', async () => {
+      host.columns.set({ table: { wrap: [], hidden: [], fixed: ['name'] } });
+      await list(START);
+      expect([keys(), wrapped()]).toEqual([['name', 'Note', 'apps', 'route'], []]);
+    });
+
+    it('keep the other columns when one is changed', async () => {
+      await list([NAME, { ...NOTE, wrap: true }, APPS, { ...ROUTE, wrap: true }]);
+      await open();
+      await click(one('column-wrap', panelRow('Note')));
+      expect([host.columns(), wrapped()]).toEqual([{ table: { wrap: ['route'] } }, ['route']]);
+    });
+
+    it('come back with Reset', async () => {
+      await list(START);
+      await open();
+      await click(tick('route'));
+      expect(keys()).toEqual(['name', 'apps', 'Note', 'route']);
+      await click(one('columns-reset'));
+      expect([keys(), host.columns()]).toEqual([['name', 'apps', 'Note'], {}]);
+    });
+
+    it('hide or freeze nothing in a list without the panel, but wrap', async () => {
+      host.config.update(({ columnState: _none, ...c }) => ({ ...c, columns: START }));
+      await fixture.whenStable();
+      expect(Array.from(root.querySelectorAll('thead th app-abbr-text')).map(h => h.textContent!.trim())).toEqual(['Name', 'Note', 'Apps', 'Route']);
+      expect(Array.from(one('row').querySelectorAll('td')).map(td => td.classList.contains('wrap-break-word'))).toEqual([false, true, false, false]);
+    });
+  });
+
+  describe('alignment', () => {
+    const ALIGNS = ['left', 'center', 'right', 'numeric'] as const;
+    const alignClasses = (el: Element) => Array.from(el.classList).filter(c => /^(text-(left|center|right)|tabular-nums)$/.test(c)).sort();
+    const apps = async (col: Partial<SignalListColumn<Row>>) => {
+      host.config.update(c => ({ ...c, columns: [NAME, { ...APPS, ...col }, ROUTE] }));
+      await fixture.whenStable();
+    };
+    const appsCell = () => one('row').querySelectorAll('td')[1];
+
+    it('puts a class on the cells, the total and the heading', async () => {
+      host.totals.set({ label: 'Total', values: { apps: '5' } });
+      for (const [align, classes] of [
+        ['left', ['text-left']], ['center', ['text-center']], ['right', ['text-right']], ['numeric', ['tabular-nums', 'text-right']],
+      ] as const) {
+        await apps({ align, headerAlign: 'center' });
+        const total = root.querySelectorAll('tfoot td, tfoot th')[1];
+        expect([align, alignClasses(appsCell()), alignClasses(total)]).toEqual([align, classes, classes]);
+        expect([appsCell(), total].map(c => c.hasAttribute('data-numeric'))).toEqual(align === 'numeric' ? [true, true] : [false, false]);
+        expect(alignClasses(th('apps'))).toEqual(['text-center']);
+      }
+      expect([alignClasses(th('name')), alignClasses(one('row').querySelector('td')!)]).toEqual([['text-left'], ['text-left']]);
+    });
+
+    it('puts the sort icon before the text of a right-aligned heading, for the eye only', async () => {
+      const seen = [];
+      for (const headerAlign of ['left', 'center', 'right'] as const) {
+        await apps({ headerAlign });
+        const button = th('apps').querySelector('button')!;
+        // Its text, not the icon, is what stays on one line with the other headings.
+        const onLine = ['self-baseline', 'leading-6'].every(c => button.firstElementChild!.classList.contains(c));
+        seen.push([button.classList.contains('flex-row-reverse'), onLine, button.textContent!.trim()]);
+      }
+      expect(seen).toEqual([[false, false, seen[0][2]], [false, false, seen[0][2]], [true, true, seen[0][2]]]);
+    });
+
+    it('reaches a button in a cell, and what opens the rest of a compound cell', async () => {
+      await apps({ align: 'right', open: () => undefined });
+      const button = one('cell-open', appsCell());
+      expect([alignClasses(button), button.classList.contains('[text-align:inherit]')]).toEqual([[], true]);
+
+      const seen = [];
+      for (const align of ALIGNS) {
+        await apps({ align, kind: 'compound', maxVisible: 1, compound: () => [{ text: 'a' }, { text: 'b' }] });
+        seen.push(Array.from(one('compound-expand', appsCell()).classList).find(c => c.startsWith('self-')));
+      }
+      expect(seen).toEqual(['self-start', 'self-center', 'self-end', 'self-end']);
+    });
+
+    it('goes by what a person saved, in the table only', async () => {
+      host.columns.set({ table: { align: { apps: { content: 'center' } } } });
+      await apps({ align: 'numeric' });
+      expect([alignClasses(appsCell()), alignClasses(th('apps'))]).toEqual([['text-center'], ['text-right']]);
+
+      host.viewMode.set('card');
+      await fixture.whenStable();
+      const card = one('card').outerHTML;
+      await apps({ align: undefined });
+      expect(one('card').outerHTML).toBe(card);
+    });
+
+    it('works in a list without the panel', async () => {
+      host.config.update(({ columnState: _none, ...c }) => ({ ...c, columns: [NAME, { ...APPS, align: 'numeric' }] }));
+      await fixture.whenStable();
+      expect([alignClasses(appsCell()), alignClasses(root.querySelectorAll('thead th')[1])]).toEqual([['tabular-nums', 'text-right'], ['text-right']]);
+    });
+  });
+
+  // happy-dom lays nothing out: 8 px for each character, 16 px to the em.
+  describe('numbers', () => {
+    const rows = signal<Row[]>([]);
+    let cellWidth = 500;
+    let linkWidth = 0;
+    // Safari measures a text up to a pixel wider or narrower by where it stands.
+    let rounding = 0;
+    const COUNT: SignalListColumn<Row> = { header: 'Count', key: 'count', align: 'numeric', render: r => r.note };
+    const cellsOf = (within: string, at: number) =>
+      Array.from(root.querySelectorAll<HTMLElement>(`${within} tr`)).map(tr => tr.children[at] as HTMLElement);
+    const spaceOf = (cell: HTMLElement) => Math.round(parseFloat(/([\d.]+)em\)/.exec(cell.style.paddingRight)?.[1] ?? '0') * 16);
+    const spaces = (at = 1) => cellsOf('tbody', at).map(spaceOf);
+    // The list measures again when an observer says that its texts changed.
+    const settle = async () => {
+      await fixture.whenStable();
+      await new Promise(resolve => setTimeout(resolve));
+      await fixture.whenStable();
+    };
+    const show = async (texts: string[], columns = [NAME, COUNT, ROUTE]) => {
+      rows.set(texts.map((note, i) => ({ name: `${note}-${i}`, apps: i, note, route: '' })));
+      host.config.update(c => ({ ...c, pagedItems: rows, columns }));
+      await settle();
+    };
+
+    beforeEach(() => {
+      cellWidth = 500;
+      linkWidth = 0;
+      rounding = 0;
+      // Space around a text takes no room, that within it does.
+      const width = (range: Range) => {
+        const length = (range.startOffset === 0 ? range.toString().trim() : range.toString().trimEnd()).length;
+        return length * 8 + (range.startOffset > 0 && length > 0 ? rounding : 0);
+      };
+      vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+        if (this.matches('tbody a')) return box(0, 0, linkWidth, 20)();
+        return box(0, 0, this.matches('td *, th *') ? this.textContent!.trim().length * 8 : cellWidth, 30)();
+      });
+      vi.spyOn(Range.prototype, 'getBoundingClientRect').mockImplementation(function (this: Range) { return box(0, 0, width(this), 20)(); });
+      vi.spyOn(Range.prototype, 'getClientRects').mockImplementation(function (this: Range) {
+        // More than 20 characters go on a second line, in a wrapped column what does not fit beside the space.
+        const cell = this.startContainer.parentElement!.closest<HTMLElement>('td, th')!;
+        const line = cell.classList.contains('wrap-break-word') ? cellWidth - spaceOf(cell) : 160;
+        return Array.from({ length: Math.ceil(width(this) / line) }, (_, i) => box(0, i * 20, 8, 20)()) as unknown as DOMRectList;
+      });
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it('give a shorter rest the space it lacks', async () => {
+      await show(['12 of 13', '0 of 4', '3 of 120']);
+      expect(spaces()).toEqual([8, 16, 0]);
+      expect(spaces(0)).toEqual([0, 0, 0]);
+    });
+
+    it('stay lined up when a value arrives later', async () => {
+      const running = signal<Record<number, string>>({});
+      const late: SignalListColumn<Row> = { ...COUNT, render: r => running()[r.apps] ?? r.note };
+      await show(['— / 3', '2 / 30'], [NAME, late]);
+      expect(spaces()).toEqual([8, 0]);
+      running.set({ 0: '1 / 300' });
+      await settle();
+      expect(spaces()).toEqual([0, 8]);
+    });
+
+    it('leave nothing behind on the next page, nor when the column is no longer numeric', async () => {
+      await show(['12 of 13', '4']);
+      expect(spaces()).toEqual([0, 48]);
+      await show(['1', '22']);
+      expect(cellsOf('tbody', 1).map(c => c.style.paddingRight)).toEqual(['', '']);
+
+      await show(['12 of 13', '4']);
+      host.columns.set({ table: { align: { count: { content: 'left' } } } });
+      await settle();
+      expect(cellsOf('tbody', 1).map(c => c.style.paddingRight)).toEqual(['', '']);
+    });
+
+    it('give the room of a narrow column to the text first', async () => {
+      cellWidth = 12;
+      await show(['12 of 13', '4']);
+      expect(spaces()).toEqual([0, 4]);
+    });
+
+    it.each([['cut off', []], ['wrapped', ['count']]])('leave the text its room when the column gets a little narrower, %s', async (_name, wrap) => {
+      host.columns.set({ table: { wrap } });
+      cellWidth = 78;
+      await show(['999 of 4', '3 of 130']);
+      expect(spaces()).toEqual([14, 0]);
+      for (const width of [77, 76, 70]) {
+        cellWidth = width;
+        // The list sees one change, and measures once.
+        one('row').append(document.createComment(''));
+        await settle();
+        expect([width, spaces()]).toEqual([width, [width - 64, 0]]);
+      }
+    });
+
+    it('count what stands beside the text, such as the sign of a link', async () => {
+      cellWidth = 90;
+      await show(['999 of 4', '3 of 130'], [NAME, { ...COUNT, externalLink: () => 'https://x.test' }, ROUTE]);
+      expect(spaces()).toEqual([16, 0]);
+      linkWidth = 84;
+      host.totals.set({ label: 'Total', values: { count: '5' } });
+      await settle();
+      expect(spaces()).toEqual([6, 0]);
+    });
+
+    it('take the value of the last column, not its hidden buttons', async () => {
+      await show(['12 of 13', '0 of 4', '3 of 120'], [NAME, COUNT]);
+      expect(one('row').children[1].querySelector('[data-row-choice]')).not.toBeNull();
+      expect(spaces()).toEqual([8, 16, 0]);
+    });
+
+    it('take the value of a link and a button', async () => {
+      await show(['12 of 13', '4'], [NAME, { ...COUNT, kind: 'link', link: () => ['/x'] }, { ...COUNT, key: 'open', open: () => undefined }]);
+      expect([spaces(1), spaces(2)]).toEqual([[0, 48], [0, 48]]);
+    });
+
+    it('skip a text on more than one line', async () => {
+      await show(['12 of 13', '4', '5 of those that were looked at']);
+      expect(spaces()).toEqual([0, 48, 0]);
+    });
+
+    it('line the total up, without making room for it', async () => {
+      host.totals.set({ label: 'Total', values: { count: '5 of 1200' } });
+      await show(['12 of 13', '4']);
+      expect([spaces(), cellsOf('tfoot', 1).map(spaceOf)]).toEqual([[0, 48], [0]]);
+      host.totals.set({ label: 'Total', values: { count: '5' } });
+      await settle();
+      expect([spaces(), cellsOf('tfoot', 1).map(spaceOf)]).toEqual([[0, 48], [48]]);
+    });
+
+    it('are not measured in a column that lines up as it is', async () => {
+      const measured = vi.mocked(Range.prototype.getBoundingClientRect);
+      host.totals.set({ label: 'Total', values: { count: '5 of 1200' } });
+      await show(['12', '4', 'Unlimited']);
+      expect([measured.mock.calls.length, spaces()]).toEqual([0, [0, 0, 0]]);
+      await show(['12', '4 of 5']);
+      expect([measured.mock.calls.length > 0, spaces()]).toEqual([true, [40, 0]]);
+    });
+
+    it('line up a total that shares its cell with the label', async () => {
+      host.columns.set({ table: { hidden: ['name'] } });
+      host.totals.set({ label: 'Total, all rows', values: { count: '5' } });
+      await show(['12 of 13', '4']);
+      expect([spaces(0), cellsOf('tfoot', 0).map(spaceOf)]).toEqual([[0, 48], [48]]);
+    });
+
+    it('leave a cell alone whose space stays the same', async () => {
+      host.totals.set({ label: 'Total', values: { count: '5' } });
+      await show(['12 of 13', '4', '6']);
+      const touched: Node[] = [];
+      const seen = new MutationObserver(records => touched.push(...records.map(r => r.target)));
+      seen.observe(table(), { attributes: true, attributeFilter: ['style'], subtree: true });
+      host.totals.set({ label: 'Total', values: { count: '5 of 13' } });
+      await settle();
+      seen.disconnect();
+      expect([spaces(), touched]).toEqual([[0, 48, 48], cellsOf('tfoot', 1)]);
+    });
+
+    it('do not move for a pixel of rounding, but do for more', async () => {
+      host.totals.set({ label: 'Total', values: { count: '5' } });
+      await show(['12 of 13', '4']);
+      const measureWith = async (more: number) => {
+        rounding = more;
+        host.totals.set({ label: `Total ${more}`, values: { count: '5' } });
+        await settle();
+        return spaces();
+      };
+      expect([await measureWith(1), await measureWith(-1), await measureWith(2)]).toEqual([[0, 48], [0, 48], [0, 50]]);
+    });
+
+    it('are measured once for each text of a column', async () => {
+      const measured = vi.mocked(Range.prototype.getClientRects);
+      await show(['1 / 1', '1 / 1', '2 / 10', '1 / 1', '2 / 10']);
+      expect(spaces()).toEqual([8, 8, 0, 8, 0]);
+      measured.mockClear();
+      host.totals.set({ label: 'Total', values: { count: '1 / 1' } });
+      await settle();
+      // The two texts, and the total, which is bold.
+      expect(measured).toHaveBeenCalledTimes(3);
+    });
+
+    it('line versions up on their first number, whatever the language groups thousands with', async () => {
+      // A comma groups thousands here, as a dot does in German.
+      await show(['1,260', '10,2'], [NAME, COUNT, { ...COUNT, key: 'version', sorts: ['semver', 'natural'] }]);
+      expect([spaces(1), spaces(2)]).toEqual([[16, 0], [0, 16]]);
+    });
+
+    it('leave the text of a cell whole', async () => {
+      const content = () => cellsOf('tbody', 1).map(c => [c.textContent!, Array.from(c.childNodes).filter(n => n.nodeType === Node.TEXT_NODE).length]);
+      await show(['12 of 13', '4'], [NAME, { ...COUNT, align: undefined }, ROUTE]);
+      const plain = content();
+      await show(['12 of 13', '4']);
+      expect(spaces()).toEqual([0, 48]);
+      expect(content()).toEqual(plain);
+    });
+
+    it('have their whole space when the column is fitted to its text', async () => {
+      cellWidth = 12;
+      await show(['12 of 13', '4']);
+      let atFit: number[] = [];
+      th('count').getBoundingClientRect = () => {
+        if (table().style.width === 'max-content') atFit = spaces();
+        return box(0, 0, table().style.width === 'max-content' ? 88 : 12, 30)();
+      };
+      await open();
+      await click(one('column-fit', panelRow('count')));
+      expect(atFit).toEqual([0, 48]);
+      expect(host.columns().table!.widths!['count']).toBe(88);
+      await settle();
+      expect(spaces()).toEqual([0, 4]);
+    });
+  });
+
+  describe('align', () => {
+    const NUMBERS: SignalListColumn<Row>[] = [NAME, NOTE, { ...APPS, align: 'numeric' }, ROUTE];
+    const button = (key: string) => one('column-align', panelRow(key));
+    const lines = () => Array.from(root.querySelectorAll<HTMLElement>('app-signal-list-align'));
+    const groups = () => Array.from(root.querySelectorAll<HTMLElement>('app-signal-list-align [role="radiogroup"]'));
+    const radios = (group: HTMLElement) => Array.from(group.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
+    const nameOf = (radio: HTMLInputElement) => radio.closest('label')!.querySelector('.sr-only:not(input)')!.textContent!.trim();
+    const chosen = () => groups().map(g => nameOf(radios(g).find(r => r.checked)!));
+    const choose = async (part: 0 | 1, name: string) => {
+      const radio = radios(groups()[part]).find(r => nameOf(r) === name)!;
+      radio.checked = true;
+      radio.dispatchEvent(new Event('change', { bubbles: true }));
+      await fixture.whenStable();
+    };
+    const isRight = (el: Element) => el.classList.contains('text-right');
+
+    beforeEach(async () => {
+      host.config.update(c => ({ ...c, columns: NUMBERS }));
+      await open();
+    });
+
+    it('opens its lines for one column at a time', async () => {
+      expect([lines().length, button('Note').getAttribute('aria-expanded'), button('Note').getAttribute('aria-label')]).toEqual([0, 'false', 'Align Note']);
+      await click(button('Note'));
+      expect([lines().length, button('Note').getAttribute('aria-expanded')]).toEqual([1, 'true']);
+      expect(root.querySelector(`[id="${button('Note').getAttribute('aria-controls')}"]`)).toBe(lines()[0]);
+      expect(panelRow('Note').contains(lines()[0])).toBe(true);
+      await click(button('apps'));
+      expect([lines().length, panelRow('apps').contains(lines()[0]), button('Note').getAttribute('aria-expanded')]).toEqual([1, true, 'false']);
+      // A closed one does not point at the lines of another.
+      expect([button('Note'), button('apps')].map(b => b.hasAttribute('aria-controls'))).toEqual([false, true]);
+      await click(button('apps'));
+      expect(lines()).toHaveLength(0);
+
+      await click(button('Note'));
+      await open();
+      await open();
+      expect(lines()).toHaveLength(0);
+    });
+
+    it('offers icon radio buttons, a group for each part', async () => {
+      await click(button('apps'));
+      expect(groups().map(g => g.getAttribute('aria-label'))).toEqual(['Apps, content, horizontal', 'Apps, heading, horizontal']);
+      expect(groups().map(g => radios(g).map(nameOf))).toEqual([['Left', 'Center', 'Right', 'Numeric'], ['Left', 'Center', 'Right']]);
+      expect(groups().map(g => Array.from(g.querySelectorAll('[aria-hidden="true"]')).map(i => i.textContent!.trim())))
+        .toEqual([['format_align_left', 'format_align_center', 'format_align_right', '123'], ['format_align_left', 'format_align_center', 'format_align_right']]);
+      expect(groups().map(g => Array.from(g.querySelectorAll('label')).map(l => l.title))).toEqual(groups().map(g => radios(g).map(nameOf)));
+      // One tab stop each: the radio buttons of a group share a name of their own.
+      const names = groups().map(g => new Set(radios(g).map(r => r.name)));
+      expect([names[0].size, names[1].size, new Set([...names[0], ...names[1]]).size]).toEqual([1, 1, 2]);
+      expect(chosen()).toEqual(['Numeric', 'Right']);
+    });
+
+    it('changes one part and leaves the other, without a message', async () => {
+      await click(button('Note'));
+      await choose(0, 'Numeric');
+      expect(host.columns()).toEqual({ table: { align: { Note: { content: 'numeric' } } } });
+      expect([chosen(), isRight(one('row').children[1]), isRight(th('Note'))]).toEqual([['Numeric', 'Left'], true, false]);
+      await choose(1, 'Right');
+      expect(host.columns()).toEqual({ table: { align: { Note: { content: 'numeric', header: 'right' } } } });
+      expect([isRight(th('Note')), said()]).toEqual([true, '']);
+    });
+
+    it('keeps the other columns, and Reset goes back to the start of each', async () => {
+      host.columns.set({ table: { align: { Note: { header: 'center' } } } });
+      await fixture.whenStable();
+      await click(button('apps'));
+      await choose(0, 'Left');
+      expect(host.columns()).toEqual({ table: { align: { Note: { header: 'center' }, apps: { content: 'left' } } } });
+      await click(one('columns-reset'));
+      expect([host.columns(), chosen()]).toEqual([{}, ['Numeric', 'Right']]);
+    });
+
+    it('stays open while its column moves, and does not drag it', async () => {
+      await click(button('Note'));
+      await click(one('column-later', panelRow('Note')));
+      expect(keys()).toEqual(['name', 'apps', 'Note', 'route']);
+      expect(panelRow('Note').contains(lines()[0])).toBe(true);
+      panelRow('apps').getBoundingClientRect = box(0, 0, 100, 20);
+      panelRow('Note').getBoundingClientRect = box(0, 20, 100, 60);
+      panelRow('route').getBoundingClientRect = box(0, 80, 100, 20);
+      pointer('pointerdown', groups()[0].querySelector('label')!, 50, 50);
+      pointer('pointermove', document, 50, 5);
+      pointer('pointerup', document, 50, 5);
+      await fixture.whenStable();
+      expect(keys()).toEqual(['name', 'apps', 'Note', 'route']);
+    });
+
+    it('is not there for a hidden column, nor for the cards or statistics', async () => {
+      await click(button('Note'));
+      await click(tick('Note'));
+      expect([button('Note'), lines().length, !!button('apps')]).toEqual([null, 0, true]);
+      host.viewMode.set('card');
+      await fixture.whenStable();
+      expect(root.querySelectorAll('[data-test="column-align"]')).toHaveLength(0);
     });
   });
 

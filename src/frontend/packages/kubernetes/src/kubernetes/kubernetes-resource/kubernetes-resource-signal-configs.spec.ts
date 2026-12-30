@@ -14,10 +14,21 @@ import { KubeNamespaceDataService } from '../../services/domain-data/kube-namesp
 import { KubePodDataService } from '../../services/domain-data/kube-pod-data.service';
 import { KubeServiceDataService } from '../../services/domain-data/kube-service-data.service';
 import {
+  buildClusterRolesSignalConfig,
+  buildConfigMapsSignalConfig,
+  buildDeploymentsSignalConfig,
   buildJobsSignalConfig,
   buildNamespacesSignalConfig,
+  buildPersistentVolumeClaimsSignalConfig,
+  buildPersistentVolumesSignalConfig,
   buildPodsSignalConfig,
+  buildReplicaSetsSignalConfig,
+  buildRolesSignalConfig,
+  buildSecretsSignalConfig,
+  buildServiceAccountsSignalConfig,
   buildServicesSignalConfig,
+  buildStatefulSetsSignalConfig,
+  buildStorageClassesSignalConfig,
 } from './kubernetes-resource-signal-configs';
 
 describe('kubernetes-resource-signal-configs — workload mode', () => {
@@ -401,6 +412,24 @@ describe('kubernetes-resource-signal-configs — namespace links', () => {
 
   const ctx = { kubeGuid: 'cnsi-1', selectedNamespace: signal(undefined).asReadonly(), isWorkloadView: false };
   const column = (cfg: { columns: readonly any[] }, key: string) => cfg.columns.find(c => c.key === key);
+
+  it('lines up the columns with counts and amounts', () => {
+    const numeric = Object.fromEntries(Object.entries({
+      buildPodsSignalConfig, buildServicesSignalConfig, buildNamespacesSignalConfig, buildConfigMapsSignalConfig, buildSecretsSignalConfig,
+      buildDeploymentsSignalConfig, buildReplicaSetsSignalConfig, buildStatefulSetsSignalConfig, buildPersistentVolumesSignalConfig,
+      buildPersistentVolumeClaimsSignalConfig, buildStorageClassesSignalConfig, buildJobsSignalConfig, buildRolesSignalConfig,
+      buildClusterRolesSignalConfig, buildServiceAccountsSignalConfig,
+    }).map(([name, build]) => [
+      name.replace(/^build|SignalConfig$/g, ''),
+      build(ctx as any, TestBed.inject(Injector)).columns.filter((c: any) => c.align === 'numeric').map((c: any) => c.header),
+    ]).filter(([, headers]) => headers.length > 0));
+    expect(numeric).toEqual({
+      Pods: ['Restarts', 'Age'], Services: ['Age'], Namespaces: ['Age'], ConfigMaps: ['Data Keys', 'Age'], Secrets: ['Data Keys', 'Age'],
+      Deployments: ['Ready', 'Available', 'Age'], ReplicaSets: ['Desired', 'Current', 'Ready', 'Age'], StatefulSets: ['Ready', 'Age'],
+      PersistentVolumes: ['Capacity', 'Age'], PersistentVolumeClaims: ['Capacity', 'Age'], StorageClasses: ['Age'], Jobs: ['Completions', 'Duration', 'Age'],
+      Roles: ['Rules', 'Age'], ClusterRoles: ['Rules', 'Age'], ServiceAccounts: ['Secrets', 'Age'],
+    });
+  });
 
   // Config maps, secrets, deployments and the other generic lists share
   // one Namespace column.

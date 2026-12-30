@@ -352,6 +352,7 @@
         (resizeColumn)="resizeColumn($event.key, $event.by)"
         (fitColumn)="fitColumn($event)"
         (wrapColumn)="wrapColumn($event.key, $event.wrap)"
+        (alignColumn)="alignColumn($event.key, $event.align)"
         (resetColumns)="resetColumns($event.both)" />
       <span role="status" data-test="column-status" class="sr-only">{{ columnMessage() }}</span>
     }
@@ -765,7 +766,7 @@
             }
             @for (col of visibleColumns(); track columnKey(col)) {
               @if (col.kind !== 'favorite' && col.kind !== 'actions') {
-                <th [class]="'text-left px-3 py-2 font-semibold text-sm text-content-text whitespace-nowrap' + (config().columnState ? ' bg-content-secondary select-none' + (pinClass(col) || ' relative') : '')"
+                <th [class]="alignClass[alignOf(col).header] + ' px-3 py-2 font-semibold text-sm text-content-text whitespace-nowrap' + (config().columnState ? ' bg-content-secondary select-none' + (pinClass(col) || ' relative') : '')"
                     [style.left.px]="pinned().left[columnKey(col)]"
                     [style.min-width]="wraps(col) ? columnWidth(col) : null"
                     [attr.data-key]="config().columnState ? columnKey(col) : null"
@@ -795,8 +796,10 @@
                       [attr.aria-describedby]="config().columnState ? hintId + (isTitleColumn(col) ? '-title' : '') : null"
                       [attr.title]="config().columnState ? col.header : null"
                       [class.select-none]="config().multiSort"
+                      [class.flex-row-reverse]="alignOf(col).header === 'right'"
                       class="inline-flex items-center gap-1 max-w-full hover:text-content-muted">
-                      <span [class.truncate]="config().columnState"><app-abbr-text [text]="col.header" /></span>
+                      <!-- Reversed, the icon would set the line that the headings stand on; as tall as the icon, the text stays centered beside it. -->
+                      <span [class.truncate]="config().columnState" [class.self-baseline]="alignOf(col).header === 'right'" [class.leading-6]="alignOf(col).header === 'right'"><app-abbr-text [text]="col.header" /></span>
                       @if (sortDirectionFor(col) === 'asc') {
                         <span aria-hidden="true" class="material-icons text-base opacity-60 rotate-180">sort</span>
                       } @else if (sortDirectionFor(col) === 'desc') {
@@ -899,7 +902,8 @@
                 } @else {
                 <!-- favorite/actions kinds are excluded by the branch above -->
                 <!-- A fixed column stays in view on the row's own color. -->
-                <td [class]="'px-3 py-2 align-top text-sm text-content-text' + (pinClass(col) && ' bg-inherit' + pinClass(col))"
+                <td [class]="alignClass[alignOf(col).content] + ' px-3 py-2 align-top text-sm text-content-text' + (pinClass(col) && ' bg-inherit' + pinClass(col))"
+                    [attr.data-numeric]="numericOf(col)"
                     [style.left.px]="pinned().left[columnKey(col)]"
                     [class.wrap-break-word]="wraps(col)"
                     [class.truncate]="!wraps(col) && col.kind !== 'radio' && col.kind !== 'checkbox' && col.kind !== 'gauge' && col.kind !== 'template'"
@@ -913,7 +917,7 @@
                       <span aria-hidden="true" class="material-icons shrink-0 text-base leading-none">launch</span>{{ col.render(row) }}
                     </a>
                   } @else if (col.open; as open) {
-                    <button type="button" data-test="cell-open" (click)="$event.stopPropagation(); open(row)" class="text-accent hover:underline text-left max-w-full" [class.truncate]="!wraps(col)">{{ col.render(row) }}</button>
+                    <button type="button" data-test="cell-open" (click)="$event.stopPropagation(); open(row)" class="text-accent hover:underline [text-align:inherit] max-w-full" [class.truncate]="!wraps(col)">{{ col.render(row) }}</button>
                   } @else if (col.kind === 'link' && col.link) {
                     @if (col.link(row); as target) {
                       <a [routerLink]="target" [queryParams]="col.linkQueryParams ? col.linkQueryParams(row) : null" (click)="$event.stopPropagation()" class="text-accent hover:underline">{{ col.render(row) }}</a>
@@ -941,7 +945,7 @@
                           data-test="compound-expand"
                           type="button"
                           (click)="toggleCompoundExpanded(col, row, $event)"
-                          class="text-xs text-content-muted hover:text-accent hover:underline cursor-pointer self-start mt-0.5">
+                          [class]="selfClass[alignOf(col).content] + ' text-xs text-content-muted hover:text-accent hover:underline cursor-pointer mt-0.5'">
                           {{ collapsedLabelFor(col, hiddenCompoundCount(col, row)) }}
                         </button>
                       } @else if (col.maxVisible !== undefined && isCompoundExpanded(col, row) && col.compound(row).length > col.maxVisible) {
@@ -949,7 +953,7 @@
                           data-test="compound-collapse"
                           type="button"
                           (click)="toggleCompoundExpanded(col, row, $event)"
-                          class="text-xs text-content-muted hover:text-accent hover:underline cursor-pointer self-start mt-0.5">
+                          [class]="selfClass[alignOf(col).content] + ' text-xs text-content-muted hover:text-accent hover:underline cursor-pointer mt-0.5'">
                           …show fewer
                         </button>
                       }
@@ -1048,15 +1052,17 @@
               @for (col of visibleColumns(); track columnKey(col)) {
                 @if (col.kind !== 'favorite' && col.kind !== 'actions') {
                   @if (columnKey(col) === totalsLabelKey()) {
-                    <th scope="row" [class]="'px-3 py-2 text-left align-top text-sm font-semibold' + (pinClass(col) && ' bg-content-secondary' + pinClass(col))"
+                    <th scope="row" [attr.data-numeric]="numericOf(col)"
+                        [class]="alignClass[alignOf(col).content] + ' px-3 py-2 align-top text-sm font-semibold' + (pinClass(col) && ' bg-content-secondary' + pinClass(col))"
                         [style.left.px]="pinned().left[columnKey(col)]">
-                      {{ totals.label }}
+                      <span data-totals-label>{{ totals.label }}</span>&ngsp;
                       @if (!isTitleColumn(col) && totals.values[columnKey(col)]; as value) {
                         <span class="block">{{ value }}</span>
                       }
                     </th>
                   } @else {
-                    <td [class]="'px-3 py-2 align-top text-sm font-semibold' + (pinClass(col) && ' bg-content-secondary' + pinClass(col))"
+                    <td [attr.data-numeric]="numericOf(col)"
+                        [class]="alignClass[alignOf(col).content] + ' px-3 py-2 align-top text-sm font-semibold' + (pinClass(col) && ' bg-content-secondary' + pinClass(col))"
                         [style.left.px]="pinned().left[columnKey(col)]">{{ totals.values[columnKey(col)] }}</td>
                   }
                 }

@@ -14,8 +14,10 @@ import { focusGroup } from '../../utils/keyboard-regions';
 import { GroupChoiceComponent } from '../group-choice/group-choice.component';
 import { RESIZE_CURSOR, followPointer, startDrag } from './pointer-drag';
 import {
-  ArrangedColumn, PinnedColumns, SignalListColumnLayout, SignalListColumnState, arrangeColumns, columnKey, dropIn, isControlColumn, pinColumns,
+  ArrangedColumn, PinnedColumns, SignalListColumnAlign, SignalListColumnLayout, SignalListColumnState, SignalListContentAlign, SignalListHeaderAlign,
+  arrangeColumns, columnAlign, columnKey, dropIn, isControlColumn, pinColumns, startLayout,
 } from './signal-list-columns';
+import { groupSeparator, numberSpaces, onesDigitEnd } from './signal-list-numbers';
 import { SignalListColumnsPanelComponent } from './signal-list-columns-panel.component';
 import type { SignalListPanelColumn } from './signal-list-columns-panel.component';
 import { SignalListSortChoice, SignalListSortKind, SignalListSortMode, SignalListSortUi, flipLevel, sortKindOf } from './signal-list-sort';
@@ -281,6 +283,21 @@ export interface SignalListColumn<T> {
   // <col> in the table's <colgroup>. Unset columns share remaining width
   // equally under the fixed table layout.
   widthHint?: string;
+  // Optional — how the column starts in the table. A list with columnState
+  // lets a person change it, and Reset goes back to it.
+  // The content: left without it. `numeric` is for a count, an amount or
+  // "x of y", and lines up the ones digits of the first number, in a column
+  // that sorts by version (see `sorts`) that of the major version.
+  align?: SignalListContentAlign;
+  // The heading: without it on the right for a numeric column, else as `align`.
+  headerAlign?: SignalListHeaderAlign;
+  // Whether a text that does not fit goes on below. Without it, it is cut off.
+  wrap?: boolean;
+  // Only in a list with columnState, as nobody could undo them elsewhere:
+  // stays in view while the table scrolls sideways, as the title always does,
+  frozen?: boolean;
+  // and starts hidden in that view.
+  hidden?: SignalListViewMode | 'both';
   // Optional — the ways the texts of this column can sort, its default
   // first; without it, in natural order. In a multiSort list whose columns
   // name any, the sort options offer the choice and Match Case per column,
@@ -626,9 +643,51 @@ const MIN_WIDTH = 70;
 const CONTROLS_WIDTH = '4.5rem';
 // Of a column without a width of its own, once the others have one in pixels.
 const COLUMN_WIDTH = '10rem';
+// Digits of one width line up under each other.
+const ALIGN_CLASS: Record<SignalListContentAlign, string> = {
+  left: 'text-left', center: 'text-center', right: 'text-right', numeric: 'text-right tabular-nums',
+};
+// Of what opens the rest of a compound cell, which does not follow the text.
+const SELF_CLASS: Record<SignalListContentAlign, string> = {
+  left: 'self-start', center: 'self-center', right: 'self-end', numeric: 'self-end',
+};
+// What a cell holds besides its value: signs, a copy button, the choice at the end of a row.
+const NOT_THE_VALUE = '[aria-hidden="true"], .sr-only, [data-row-choice], [data-totals-label], app-copy-to-clipboard';
+const GROUP_SEPARATOR = groupSeparator();
+// Of the width of a text, in pixels.
+const ROUNDING = 1.1;
 // Below it (Tailwind's sm) every column scrolls.
 const NARROW = 640;
 const NOTHING_PINNED: PinnedColumns = { left: {}, width: 0, last: null, full: [] };
+
+// The value of a cell and where its ones digit ends; null for none or several.
+function numberIn(cell: HTMLElement): { text: Text; end: number; hasRest: boolean } | null {
+  const texts: Text[] = [];
+  const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const text = walker.currentNode as Text;
+    if (text.data.trim() && !text.parentElement!.closest(NOT_THE_VALUE)) texts.push(text);
+  }
+  if (texts.length !== 1) return null;
+  const [text] = texts;
+  // In 1.260 as a version the dot groups no thousands.
+  const end = onesDigitEnd(text.data, cell.dataset['numeric'] === 'version' ? '' : GROUP_SEPARATOR);
+  return { text, end, hasRest: end < text.data.trimEnd().length };
+}
+
+// The width of a value, with what stands beside it such as the sign of a link, and
+// of what follows its ones digit; null for one on more than one line.
+function measureNumber({ text, end }: { text: Text; end: number }): { width: number; rest: number } | null {
+  const range = document.createRange();
+  range.selectNodeContents(text);
+  if (new Set(Array.from(range.getClientRects(), line => Math.round(line.top))).size > 1) return null;
+  let { width } = range.getBoundingClientRect();
+  for (let box = text.parentElement!; !box.matches('td, th') && !/^(block|flex|grid)/.test(getComputedStyle(box).display); box = box.parentElement!) {
+    width = Math.max(width, box.getBoundingClientRect().width);
+  }
+  range.setStart(text, end);
+  return { width, rest: range.getBoundingClientRect().width };
+}
 
 let nextListId = 0;
 
@@ -757,6 +816,15 @@ export class SignalListComponent<T> implements AfterViewInit {
         this.measureOverflow();
       },
     });
+    // What lines the numbers up depends on these too; the observer of the
+    // rows sees every change of their texts.
+    afterRenderEffect({
+      mixedReadWrite: () => {
+        this.columnWidths();
+        this.visibleColumns().forEach(col => this.alignOf(col));
+        this.alignNumbers();
+      },
+    });
     // The hint of a header goes away on Escape (WCAG 1.4.13). It follows the
     // header when the table scrolls, as it does to bring one that gets focus
     // into view: right after the focus, so the listener is there already.
@@ -791,21 +859,94 @@ export class SignalListComponent<T> implements AfterViewInit {
 
     // Viewport changes (window resize, container resize) shift clientHeight.
     if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => this.measureOverflow());
+      this.resizeObserver = new ResizeObserver(() => {
+        this.alignNumbers();
+        this.measureOverflow();
+      });
       this.resizeObserver.observe(el);
     }
 
     // Data changes add/remove DOM nodes in the scroll body, shifting
     // scrollHeight without triggering ResizeObserver on the body itself.
-    // A MutationObserver catches those.
+    // A MutationObserver catches those, and changed texts, before the paint.
     if (typeof MutationObserver !== 'undefined') {
-      this.mutationObserver = new MutationObserver(() => this.measureOverflow());
-      this.mutationObserver.observe(el, { childList: true, subtree: true });
+      this.mutationObserver = new MutationObserver(() => {
+        this.alignNumbers();
+        this.measureOverflow();
+      });
+      this.mutationObserver.observe(el, { childList: true, subtree: true, characterData: true });
     }
+    // Texts measured before the page's font was there have another width now.
+    void document.fonts?.ready.then(() => this.alignNumbers());
 
     // Scroll position also matters: the fade should disappear when the
     // user reaches the bottom of the list.
     el.addEventListener('scroll', this.onScroll, { passive: true });
+  }
+
+  // Lines up the ones digits of each numeric column, by space on the right of
+  // the shorter texts: the text itself stays whole for a screen reader and
+  // for copying. `limited`: no more space than the column has room for.
+  // Each space in em, to follow the size of the text.
+  private spaces = new Map<HTMLElement, number>();
+
+  private alignNumbers(limited = true): void {
+    const spaces = this.numberSpacing(limited);
+    // Only what changes is written, as each write has the browser lay out the whole table again.
+    for (const cell of this.spaces.keys()) if (!spaces.has(cell)) cell.style.paddingRight = '';
+    // px-3 is the padding of every cell.
+    for (const [cell, em] of spaces) if (this.spaces.get(cell) !== em) cell.style.paddingRight = `calc(var(--spacing-3) + ${em.toFixed(4)}em)`;
+    this.spaces = spaces;
+  }
+
+  private numberSpacing(limited: boolean): Map<HTMLElement, number> {
+    const spacing = new Map<HTMLElement, number>();
+    const table = this.scrollBody()?.nativeElement.querySelector('table');
+    const cells = Array.from(table?.querySelectorAll<HTMLTableCellElement>('[data-numeric]') ?? []);
+    if (cells.length === 0) return spacing;
+    const columns = new Map<number, { cell: HTMLElement; total: boolean; number: NonNullable<ReturnType<typeof numberIn>> }[]>();
+    for (const cell of cells) {
+      const number = numberIn(cell);
+      if (!number) continue;
+      if (!columns.has(cell.cellIndex)) columns.set(cell.cellIndex, []);
+      columns.get(cell.cellIndex)!.push({ cell, total: !!cell.closest('tfoot'), number });
+    }
+    // A cell has the same padding on both sides; the right one can have a space in it already.
+    const { fontSize, paddingLeft } = getComputedStyle(cells[0]);
+    const em = parseFloat(fontSize);
+    const padding = 2 * (parseFloat(paddingLeft) || 0);
+    for (const column of columns.values()) {
+      // Plain counts line up as they are, and measuring them costs the most on a long page.
+      if (!column.some(c => !c.total && c.number.hasRest)) continue;
+      const width = limited ? column[0].cell.getBoundingClientRect().width - padding : Infinity;
+      // Once for each text: a long column repeats a few, such as "1 / 1".
+      const sizes = new Map<string, ReturnType<typeof measureNumber>>();
+      const texts = column.flatMap(({ cell, total, number }) => {
+        const key = `${total} ${number.text.data}`;
+        let size = sizes.has(key) ? sizes.get(key) : measureNumber(number);
+        // In a column that got narrower, the old space alone can have put the text on a second line.
+        if (!size && this.spaces.delete(cell)) {
+          cell.style.paddingRight = '';
+          size = measureNumber(number);
+        }
+        sizes.set(key, size ?? null);
+        if (!size) return [];
+        const room = Math.floor(width - size.width);
+        return [{ cell, total, rest: size.rest, room }];
+      });
+      // A total can name what it covers, which is longer than any value.
+      const longest = Math.max(0, ...texts.filter(c => !c.total).map(c => c.rest));
+      const spaces = numberSpaces(texts, longest);
+      const before = texts.map(c => this.spaces.get(c.cell) ?? 0);
+      // Safari measures a text up to a pixel wider or narrower by where it stands, so moving it for that would never end.
+      // The text still gets the room first.
+      const same = spaces.every((space, i) => Math.abs(space - before[i] * em) < ROUNDING && before[i] * em <= Math.max(0, texts[i].room) + 0.05);
+      spaces.forEach((space, i) => {
+        const inEm = same ? before[i] : space / em;
+        if (inEm > 0) spacing.set(texts[i].cell, inEm);
+      });
+    }
+    return spacing;
   }
 
   private measureOverflow(): void {
@@ -1152,7 +1293,11 @@ export class SignalListComponent<T> implements AfterViewInit {
   // Moving, hiding and resizing columns ----------------------------------
 
   private readonly view = computed<SignalListViewMode>(() => this.config().viewMode?.() ?? 'table');
-  private readonly columnLayout = computed<SignalListColumnLayout>(() => this.config().columnState?.()[this.view()] ?? {});
+  // Without columnState, only what needs no way back (see `wrap`) applies.
+  private readonly columnLayout = computed<SignalListColumnLayout>(() => ({
+    ...startLayout(this.config().columns, this.view() === 'card'),
+    ...this.config().columnState?.()[this.view()],
+  }));
 
   private readonly arrangedColumns = computed<readonly ArrangedColumn<T>[]>(() => {
     const { columnState, columns } = this.config();
@@ -1180,7 +1325,7 @@ export class SignalListComponent<T> implements AfterViewInit {
   protected readonly panelColumns = computed<readonly SignalListPanelColumn[]>(() => this.arrangedColumns()
     .filter(c => c.role !== 'control')
     .map(({ key, col, shown, role, fixed }) => ({
-      key, header: col.header, shown, title: role === 'title', fixed, full: this.pinned().full.includes(key), wrap: this.wraps(col),
+      key, header: col.header, shown, title: role === 'title', fixed, full: this.pinned().full.includes(key), wrap: this.wraps(col), align: this.alignOf(col),
     })));
 
   // Said when a column changes (WCAG 4.1.3).
@@ -1248,6 +1393,24 @@ export class SignalListComponent<T> implements AfterViewInit {
     const others = [...this.wrapped()].filter(k => k !== key);
     this.changeColumns({ wrap: wrap ? [...others, key] : others }, () => `${this.columnHeader(key)} ${wrap ? 'wraps' : 'is on one line'}`);
   }
+
+  protected alignOf(col: SignalListColumn<T>): Required<SignalListColumnAlign> {
+    return columnAlign(col, this.columnLayout().align);
+  }
+
+  // No message: the radio button itself says what is chosen.
+  protected alignColumn(key: string, align: SignalListColumnAlign): void {
+    const saved = this.columnLayout().align;
+    this.changeColumns({ align: { ...saved, [key]: { ...saved?.[key], ...align } } }, () => '');
+  }
+
+  protected numericOf(col: SignalListColumn<T>): '' | 'version' | null {
+    if (this.alignOf(col).content !== 'numeric') return null;
+    return col.sorts?.includes('semver') ? 'version' : '';
+  }
+
+  protected readonly alignClass = ALIGN_CLASS;
+  protected readonly selfClass = SELF_CLASS;
 
   protected resetColumns(both: boolean): void {
     const view = this.view();
@@ -1335,6 +1498,7 @@ export class SignalListComponent<T> implements AfterViewInit {
     cell.style.minWidth = '';
     // The totals name what they cover, which is longer than any value.
     if (foot) foot.style.display = 'none';
+    this.alignNumbers(false);
     const width = Math.ceil(cell.getBoundingClientRect().width);
     table.style.cssText = before.table;
     if (col) col.style.cssText = before.col;
@@ -1390,7 +1554,7 @@ export class SignalListComponent<T> implements AfterViewInit {
   protected readonly columnHint = signal<ColumnHint | null>(null);
 
   protected columnHintText(title: boolean): string {
-    return `The Columns button can ${title ? '' : 'move, '}hide, freeze, wrap or size this column.`;
+    return `The Columns button can ${title ? '' : 'move, '}hide, freeze, wrap, align or size this column.`;
   }
 
   protected showColumnHint(ev: Event, col: SignalListColumn<T>): void {

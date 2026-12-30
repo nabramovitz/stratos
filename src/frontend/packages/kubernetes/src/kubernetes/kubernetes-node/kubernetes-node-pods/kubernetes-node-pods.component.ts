@@ -73,14 +73,14 @@ export class KubernetesNodePodsComponent {
           widthHint: '10rem',
         },
         {
-          header: 'Restarts', key: 'restarts',
+          header: 'Restarts', key: 'restarts', align: 'numeric',
           sortField: (p: KubePod) => p.expandedStatus?.restarts ?? 0,
           kind: 'text',
           render: (p: KubePod) => String(p.expandedStatus?.restarts ?? 0),
           widthHint: '6rem',
         },
         {
-          header: 'Age', key: 'createdAt',
+          header: 'Age', key: 'createdAt', align: 'numeric',
           sortField: (p: KubePod) => p.metadata?.creationTimestamp ?? '',
           kind: 'text',
           render: (p: KubePod) => formatAge(p.metadata?.creationTimestamp),
