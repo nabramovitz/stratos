@@ -40,7 +40,8 @@ async function openCreateDetails(page: Page, cfApi: CFApiHelper, secrets: any): 
   await pick(page, 1, cf.testOrg);
   await pick(page, 2, cf.testSpace);
   await next(page);
-  await expect(page.getByRole('textbox', { name: /Name/ })).toBeVisible();
+  // Next first asks CF for the apps of the space.
+  await expect(page.getByRole('textbox', { name: /Name/ })).toBeVisible({ timeout: 30000 });
 }
 
 /** The instance's row on the Services list, filtered to its name. */
@@ -102,7 +103,7 @@ test.describe('user-provided service instance: create', () => {
       const finish = page.getByRole('button', { name: 'Finish' });
       for (const bad of ['{"user": ', '["e2e"]']) {
         await credentials.fill(bad);
-        await expect(credentials).toHaveAccessibleErrorMessage('Not a valid JSON object.');
+        await expect(credentials).toHaveAccessibleErrorMessage('Enter a JSON object, for example {"username": "admin"}');
         await expect(finish).toBeDisabled();
       }
       await credentials.fill(JSON.stringify(CREDENTIALS));
@@ -145,7 +146,8 @@ test.describe('user-provided service instance: create', () => {
       const drain = page.getByRole('textbox', { name: /Syslog Drain URL/ });
       const finish = page.getByRole('button', { name: 'Finish' });
       await drain.fill('ftp://e2e-ups-drain.example.com');
-      await expect(drain).toHaveAccessibleErrorMessage('Invalid URL');
+      await expect(drain).toHaveAccessibleErrorMessage(
+        'Enter a syslog, syslog-tls, https or http URL, for example syslog://logs.example.com:514');
       await expect(finish).toBeDisabled();
       await drain.fill('syslog-tls://e2e-ups-drain.example.com:6514');
       await expect(drain).not.toHaveAttribute('aria-invalid', 'true');
@@ -153,7 +155,7 @@ test.describe('user-provided service instance: create', () => {
 
       const route = page.getByRole('textbox', { name: /Route Service URL/ });
       await route.fill('http://e2e-ups-route.example.com');
-      await expect(route).toHaveAccessibleErrorMessage('Invalid URL (route services need https)');
+      await expect(route).toHaveAccessibleErrorMessage('Enter an https URL, for example https://service.example.com');
       await expect(finish).toBeDisabled();
       await route.fill('https://e2e-ups-route.example.com');
       await expect(finish).toBeEnabled({ timeout: 15000 });
