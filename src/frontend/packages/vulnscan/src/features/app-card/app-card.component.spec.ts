@@ -33,6 +33,8 @@ describe('the app Summary card', () => {
     expect(link.getAttribute('href')).toBe('/applications/a/app-1/vulnerabilities');
     const last = html.querySelector('[data-test="last-scan"]')!.textContent!.replace(/\s+/g, ' ').trim();
     expect(last).toMatch(/^Last successful scan: Dec 1, 2026/);
+    // The findings themselves are on the tab only.
+    expect(html.querySelector('app-vulnscan-by-app-view, table')).toBeNull();
   });
 
   // The scanner gives no date then: it dates the droplets the app runs.
@@ -42,6 +44,18 @@ describe('the app Summary card', () => {
     await vi.waitFor(() => expect(html.querySelector('[data-test="last-scan"]')?.textContent!.replace(/\s+/g, ' ').trim())
       .toBe('Last successful scan: none'));
     expect(html.querySelector('[data-test="of"]')!.textContent).toBe('Current droplet');
+  });
+
+  // The same words as on the tab.
+  it.each([
+    ['not known, the current droplet is not fully scanned', [droplet('d1', {}, { scan_state: 'pending' })]],
+    ['HIGH\u00a02, not every current droplet is fully scanned', [droplet('d1', { HIGH: 2 }), droplet('d2', {}, { scan_state: 'failed' })]],
+    ['not known, the app has no current droplet', []],
+    ['none', [droplet('d1', {})]],
+  ])('says "%s"', async (text, running) => {
+    const { html } = await render(() => scannedApp({ running }));
+
+    await vi.waitFor(() => expect(html.querySelector('[data-test="counts"]')?.textContent).toBe(`Findings by severity: ${text}`));
   });
 
   it('renders nothing without a scanner', async () => {

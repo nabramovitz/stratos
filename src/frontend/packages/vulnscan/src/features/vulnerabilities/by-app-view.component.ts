@@ -1,10 +1,13 @@
-import { ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, input, linkedSignal, output, resource, viewChild } from '@angular/core';
-import { AuthSignalService, SignalListComponent, lowestFirst } from '@stratosui/core';
-import { Filters, Foundation, MergedRow, Outcome, PAGE_SIZE, RowMerger, VulnscanHost, queriesFor, readsOn, severityRank } from '@stratosui/vulnscan-core';
+import { ChangeDetectionStrategy, Component, ElementRef, HostAttributeToken, computed, effect, inject, input, linkedSignal, output, resource, viewChild } from '@angular/core';
+import { AuthSignalService, SignalListColumn, SignalListComponent, lowestFirst } from '@stratosui/core';
+import { App, DROPLET_GROUPS, Filters, Foundation, MergedRow, Outcome, PAGE_SIZE, RowMerger, VulnscanHost, compareRows, queriesFor, readsOn, severityRank } from '@stratosui/vulnscan-core';
 
 import { VULNSCAN_HOST } from '../../vulnscan-host';
-import { MissingCf } from './coverage';
+import { focusAfterRetry } from '../page-access';
+import { MissingCf, coverageLines } from './coverage';
+import { countOf, noneIn } from './current-droplets';
 import { ListReport, NAME_SORTS, READING_ROWS, VERSION_SORTS, allFailed, counted, rowList, severityPill } from './lists';
+import { PAGE_STATISTICS } from './page-statistics';
 import { StatisticsComponent } from './statistics.component';
 
 /** The rows a list holds when the operator set no other number (UI_LIST_MAX_SIZE). */
@@ -38,6 +41,11 @@ const NOTHING: Shown = { query: undefined, rows: [], total: 0, part: 'all', inco
  * over every CF the filters keep. It reads every row when there are no
  * more than the list size, as Stratos's other lists do, and the first
  * ones otherwise.
+ *
+ * With the attribute `one-app` it is the list of the one app its filters
+ * name, on that app's own page: it lists those of the app's current
+ * droplets, leaves out whose the findings are, and keeps its sort, columns
+ * and page size apart.
  */
 @Component({
   selector: 'app-vulnscan-by-app-view',
@@ -46,10 +54,21 @@ const NOTHING: Shown = { query: undefined, rows: [], total: 0, part: 'all', inco
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: { class: 'flex flex-col min-h-96 flex-1', '[attr.aria-busy]': "list().state() === 'updating' || null" },
   template: `
-    <div #notice [class]="maxed() ? noticeClass : ''">
+    @if (alone) {
+      <!-- For screen readers only, and here from the start: they announce a text that comes into a region they already have. -->
+      <p role="status" class="sr-only" data-test="list-said">{{ said() }}</p>
+    }
+    <div [class]="maxed() || brokenOff().length > 0 ? noticeClass : ''">
+      @for (line of brokenOff(); track line) {
+        <p data-test="broken-off">{{ line }}</p>
+      }
+      @if (brokenOff().length > 0) {
+        <button #again type="button" class="btn btn-secondary" data-test="read-again"
+                [attr.aria-disabled]="loading() || null" (click)="readAgain()">Retry</button>
+      }
       <p data-test="maxed">{{ maxedText() }}</p>
       @if (maxed() && allowAll()) {
-        <button type="button" class="btn btn-secondary" data-test="load-all"
+        <button #loadAll type="button" class="btn btn-secondary" data-test="load-all"
                 [attr.aria-disabled]="loading() || null" (click)="readAll()">Load all</button>
       }
     </div>
@@ -68,15 +87,24 @@ export class ByAppViewComponent {
   readonly filters = input.required<Filters>();
   /** The CFs the filters name that were not asked. */
   readonly missing = input<MissingCf[]>([]);
+  /** The CFs (by API URL) that the page itself says gave no answer: the list has no line of its own for one that gave it no row. */
+  readonly named = input<ReadonlySet<string>>(new Set());
+  /** With `one-app`: the app's current droplets. */
+  readonly droplets = input<App['running']>([]);
   readonly changed = output<ListReport>();
   /** That the list holds the first rows only, for the page to say; empty when it holds them all. */
   readonly maxedChange = output<string>();
   /** The person asks again, after no CF answered. */
   readonly retried = output<void>();
 
+  /** An attribute, not an input: the list takes its name and its first sort before inputs have values. */
+  private readonly oneApp = inject(new HostAttributeToken('one-app'), { optional: true }) !== null;
   private readonly host: VulnscanHost = inject(VULNSCAN_HOST);
   private readonly session = inject(AuthSignalService).sessionData;
-  private readonly notice = viewChild.required<ElementRef<HTMLElement>>('notice');
+  /** Not on the Vulnerabilities page, which itself says what the list lacks and how it is read. */
+  protected readonly alone = !inject(PAGE_STATISTICS, { optional: true });
+  private readonly again = viewChild<ElementRef<HTMLElement>>('again');
+  private readonly loadAll = viewChild<ElementRef<HTMLElement>>('loadAll');
   private readonly body = viewChild.required<ElementRef<HTMLElement>>('body');
 
   protected readonly readingRows = READING_ROWS;
@@ -95,8 +123,18 @@ export class ByAppViewComponent {
   private readonly start = resource({
     params: () => this.query(),
     loader: async ({ params, abortSignal }) => {
-      const merger = new RowMerger(this.host, params.foundations, params.filters);
-      return { query: params, merger, page: await merger.more(abortSignal) };
+      let merger = new RowMerger(this.host, params.foundations, params.filters);
+      let page = await merger.more(abortSignal);
+      // The current droplet of an app that does not run is in another
+      // group than `running`, as are the app's older droplets.
+      const [droplets, total] = [this.droplets().map(d => d.droplet_guid), countOf(this.droplets())];
+      if (page.incomplete.length === 0 && page.total < total) {
+        merger = new RowMerger(this.host, params.foundations, { ...params.filters, droplets: [...DROPLET_GROUPS] }, compareRows, { droplets, total });
+        do {
+          page = await merger.more(abortSignal);
+        } while (!page.done && page.rows.length === 0);
+      }
+      return { query: params, merger, page };
     },
   });
   private readonly rest = resource({
@@ -136,7 +174,7 @@ export class ByAppViewComponent {
 
   protected readonly maxed = computed(() => this.shown().part === 'maxed');
   protected readonly maxedText = computed(() => (this.maxed()
-    ? `There are ${formatted(this.shown().total)} findings. The first ${formatted(PAGE_SIZE)} are listed. Narrow the filters to list them all.`
+    ? `There are ${formatted(this.shown().total)} findings. The first ${formatted(PAGE_SIZE)} are listed.${this.alone ? '' : ' Narrow the filters to list them all.'}`
     : ''));
 
   // Rows equal in every field the API gives (the scanner's component key
@@ -153,23 +191,15 @@ export class ByAppViewComponent {
     return keys;
   });
 
-  readonly list = rowList<MergedRow>({
-    rows: this.rows,
-    count: computed(() => (this.shown().part === 'first' ? this.shown().total : this.rows().length)),
-    loading: this.loading,
-    query: computed(() => this.shown().query),
-    asked: computed(() => {
-      const query = this.shown().query;
-      return query ? queriesFor(query.filters, query.foundations).length : 0;
-    }),
-    failed: computed(() => this.shown().incomplete),
-    whole: computed(() => this.shown().part === 'all'),
-    outdated: computed(() => this.shown().query !== this.query()),
-    reload: () => void this.start.reload(),
-  }, {
-    key: 'by-app',
-    defaultSort: { field: 'cf', direction: 'asc' },
-    columns: [
+  /** Each finding then says whose it is. The rows can be of a deployment that began after the droplets were read. */
+  private readonly severalDroplets = computed(() => this.droplets().length > 1 || new Set(this.rows().map(r => r.droplet_guid)).size > 1);
+
+  /** The first columns: whose a finding is. */
+  private readonly whose = computed<SignalListColumn<MergedRow>[]>(() => {
+    if (this.oneApp) {
+      return this.severalDroplets() ? [{ header: 'Droplet', key: 'droplet', render: r => r.droplet_guid, widthHint: '19rem' }] : [];
+    }
+    return [
       {
         header: 'App', key: 'app', sortField: 'app_name', sorts: NAME_SORTS, kind: 'link',
         render: r => r.app_name,
@@ -186,11 +216,35 @@ export class ByAppViewComponent {
         render: r => this.cfName(r.foundation),
         widthHint: '10rem',
       },
+    ];
+  });
+
+  readonly list = rowList<MergedRow>({
+    rows: this.rows,
+    count: computed(() => (this.shown().part === 'first' ? this.shown().total : this.rows().length)),
+    loading: this.loading,
+    query: computed(() => this.shown().query),
+    asked: computed(() => {
+      const query = this.shown().query;
+      return query ? queriesFor(query.filters, query.foundations).length : 0;
+    }),
+    failed: computed(() => this.shown().incomplete),
+    whole: computed(() => this.shown().part === 'all'),
+    outdated: computed(() => this.shown().query !== this.query()),
+    reload: () => void this.start.reload(),
+  }, {
+    key: this.oneApp ? 'app-findings' : 'by-app',
+    defaultSort: this.oneApp
+      ? { field: 'severity', direction: 'desc', then: [{ field: 'vuln', direction: 'asc' }] }
+      : { field: 'cf', direction: 'asc' },
+    columns: computed(() => [
+      ...this.whose(),
       {
         header: 'Vulnerability', key: 'vuln', sortField: 'vuln_id',
         render: r => r.vuln_id,
         externalLink: r => (r.link?.startsWith('https://') ? r.link : null),
-        widthHint: '12rem',
+        copyValue: r => r.vuln_id,
+        widthHint: '15rem',
       },
       { header: 'Severity', key: 'severity', sortField: r => severityRank(r.severity), kind: 'pill', render: r => r.severity, pillColor: r => severityPill(r.severity), widthHint: '7rem' },
       {
@@ -201,11 +255,13 @@ export class ByAppViewComponent {
       // The lowest version with the fix first: the list sorts by it.
       { header: 'Fixed in', key: 'fixed', sortField: r => r.fixed || null, sorts: VERSION_SORTS, render: r => lowestFirst(r.fixed) || 'no fix known', widthHint: '8rem' },
       { header: 'Reported by', key: 'engines', sortField: r => enginesOf(r), render: r => enginesOf(r), widthHint: '8rem' },
-    ],
+    ]),
     getRowKey: r => this.keys().get(r) ?? '',
     itemName: 'finding',
-    rowName: r => `${r.app_name}, ${r.vuln_id}`,
-    emptyMessage: 'No vulnerabilities found for these filters',
+    rowName: r => (this.oneApp
+      ? `${r.vuln_id}, ${r.package} ${r.installed}${this.severalDroplets() ? `, droplet ${r.droplet_guid}` : ''}`
+      : `${r.app_name}, ${r.vuln_id}`),
+    emptyMessage: computed(() => (this.oneApp ? noneIn(this.droplets()) : this.alone ? 'No findings listed' : 'No vulnerabilities found for these filters')),
     loadingMessage: 'Reading vulnerabilities…',
     missing: this.missing,
     changed: this.changed,
@@ -216,21 +272,42 @@ export class ByAppViewComponent {
     }),
   });
 
+  /** One line per CF whose rows are not all here. */
+  protected readonly brokenOff = computed(() => {
+    const { failed, unanswered } = this.list();
+    const unnamed = failed().filter(o => (!o.ok && o.partial) || !this.named().has(o.foundation.apiUrl));
+    return this.alone && !unanswered() ? coverageLines([], unnamed, [], [], new Set()) : [];
+  });
+  /** What a screen reader hears of the list: how it is read, then what it lacks. */
+  protected readonly said = computed(() => {
+    const { state, unread, unanswered, errorMessage } = this.list();
+    if (state() !== 'ready') {
+      return unread() ? READING_ROWS : state() === 'updating' ? 'Updating the list…' : '';
+    }
+    if (unanswered()) {
+      return errorMessage ?? '';
+    }
+    return [...this.brokenOff(), this.maxedText()].filter(Boolean).join('. ');
+  });
+
   constructor() {
     effect(() => this.maxedChange.emit(this.maxedText()));
-    // Load all goes with the notice once everything is read: focus on it
-    // moves to the list instead of being lost (WCAG 2.4.3). An effect runs
-    // before the template, so the button is still there.
-    effect(() => {
-      if (!this.maxed() && this.notice().nativeElement.contains(document.activeElement)) {
-        this.body().nativeElement.focus();
-      }
-    });
+    // Load all goes once everything is read, and Retry once nothing is
+    // missing: focus on them moves to the list.
+    focusAfterRetry(this.maxed, this.loadAll, this.body);
+    focusAfterRetry(() => this.brokenOff().length > 0, this.again, this.body);
   }
 
   protected readAll(): void {
     if (!this.loading()) {
       this.wantsAll.set(true);
+    }
+  }
+
+  /** Reads the list anew, unless it is being read. */
+  readAgain(): void {
+    if (!this.loading()) {
+      this.start.reload();
     }
   }
 
